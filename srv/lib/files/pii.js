@@ -78,4 +78,17 @@ function scanPII(text, { tabular = false } = {}) {
     };
 }
 
-module.exports = { extractPII, scanPII, luhnValid };
+/**
+ * Mask every PII value in `text` except the ones in `kept` (used for dataset
+ * tool output, which the user never reviewed value-by-value).
+ */
+function redactExcept(text, kept, { tabular = true } = {}) {
+    if (typeof text !== 'string' || !text) return text;
+    let out = text;
+    for (const { type, re, accept } of detectors(tabular)) {
+        out = out.replace(re, m => (kept.has(m) || !accept(m) ? m : `[REDACTED_${type.toUpperCase()}]`));
+    }
+    return out;
+}
+
+module.exports = { extractPII, scanPII, redactExcept, luhnValid };

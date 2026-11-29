@@ -1,4 +1,8 @@
 'use strict';
+const os         = require('os');
+const fs         = require('fs');
+const path       = require('path');
+const crypto     = require('crypto');
 const cds        = require('@sap/cds');
 const cors       = require('cors');
 const express    = require('express');
@@ -6,18 +10,28 @@ const multer     = require('multer');
 const rateLimit  = require('express-rate-limit');
 const { ipKeyGenerator } = rateLimit;
 const { requireAuth }     = require('./lib/auth/middleware');
-const { MAX_FILE_SIZE_BYTES } = require('./lib/utils/constants');
+const { MAX_FILE_SIZE_BYTES, DATASET } = require('./lib/utils/constants');
 const { AppError, toClientMessage } = require('./lib/utils/errors');
 const { parseChatRequest } = require('./lib/utils/validation');
 const { resolveFileKind, unsupportedTypeError } = require('./lib/files/file-types');
 const { extractDocument } = require('./lib/files/document-extractor');
+const datasetStore = require('./lib/data/store');
+const { isUuid } = require('./lib/utils/validation');
 
 const IS_PROD    = process.env.NODE_ENV === 'production';
 const BODY_LIMIT = process.env.BODY_LIMIT || '5mb';   // a prompt (50k) + spec (200k) + history is well under 1 MB
 
 // ── Multer ────────────────────────────────────────────────────────────────────
+// Disk storage: a 100 MB workbook is streamed to a temp file and parsed from
+// there instead of being held in memory as one Buffer per concurrent upload.
+const UPLOAD_DIR = path.join(os.tmpdir(), 'ai-chat-uploads');
+fs.mkdirSync(UPLOAD_DIR, { recursive: true });
+
 const upload = multer({
-    storage: multer.memoryStorage(),
+    storage: multer.diskStorage({
+        destination: UPLOAD_DIR,
+        filename: (_req, _file, cb) => cb(null, crypto.randomUUID())   // never trust the client's file name on disk
+    }),
     limits: { fileSize: MAX_FILE_SIZE_BYTES, files: 1 },
     fileFilter(_req, file, cb) {
         resolveFileKind(file.originalname, file.mimetype)
@@ -109,11 +123,14 @@ async function runStream(req, res, tag, { requireSession }, work) {
     });
 
     console.log(`[${tag}] start | user=${req.user?.userId} model=${params.modelId} category=${params.category || '-'} ` +
-        `promptChars=${params.prompt.length} specChars=${params.extractedText?.length || 0}`);
+        `promptChars=${params.prompt.length} specChars=${params.extractedText?.length || 0}` +
+        `${params.regenerate ? ' regenerate' : ''}${params.editMessageId ? ' edit' : ''}${params.webSearch ? ' web' : ''}`);
 
     try {
         const srv = await cds.connect.to('AIService');
-        await work(srv, params, chunk => { if (chunk) sendSSE(res, { status: 'chunk', content: chunk }); });
+        await work(srv, params,
+            chunk => { if (chunk) sendSSE(res, { status: 'chunk', content: chunk }); },
+            () => sendSSE(res, { status: 'reset' }));
         sendSSE(res, { status: 'done' });
         console.log(`[${tag}] done | user=${req.user?.userId} ms=${Date.now() - startedAt} clientGone=${clientGone}`);
     } catch (err) {
@@ -155,16 +172,25 @@ cds.on('bootstrap', app => {
 
     // ── Document upload (JWT protected) ───────────────────────────────────────
     // Accepts PDF, DOCX, XLSX and CSV. Returns { text, piiList, piiOverflow, meta }.
+    // Spreadsheets (any size) are parsed into a server-side dataset; the response
+    // text then carries a profile and a [[dataset:<id>]] marker for the tools.
     app.post('/odata/uploadDoc',
         requireAuth,
         uploadLimiter,
+        (req, res, next) => {
+            // Large workbooks take a while to upload and parse.
+            const ms = DATASET.PARSE_TIMEOUT_MS + 120_000;
+            if (typeof req.setTimeout === 'function') req.setTimeout(ms);
+            if (typeof res.setTimeout === 'function') res.setTimeout(ms);
+            next();
+        },
         handleUpload,
         async (req, res) => {
             if (!req.file) return res.status(400).json({ error: 'No file uploaded.' });
             console.log(`[uploadDoc] received | user=${req.user?.userId} file="${req.file.originalname}" ` +
                 `mime=${req.file.mimetype} bytes=${req.file.size}`);
             try {
-                res.json(await extractDocument(req.file));
+                res.json(await extractDocument(req.file, { userId: req.user?.userId }));
             } catch (err) {
                 if (err instanceof AppError) {
                     console.warn(`[uploadDoc] rejected | user=${req.user?.userId} status=${err.statusCode} reason="${err.message}"`);
@@ -172,6 +198,30 @@ cds.on('bootstrap', app => {
                 }
                 console.error('[uploadDoc] unexpected failure:', err?.message);
                 res.status(500).json({ error: 'Document extraction failed.' });
+            } finally {
+                if (req.file?.path) fs.promises.unlink(req.file.path).catch(() => {});
+            }
+        }
+    );
+
+    // ── Dataset exports (JWT protected, owner only) ───────────────────────────
+    // Links like /odata/datasets/files/<uuid> are produced by the dataset_export tool.
+    app.get('/odata/datasets/files/:fileId',
+        requireAuth,
+        async (req, res) => {
+            if (!isUuid(req.params.fileId)) return res.status(404).json({ error: 'File not found.' });
+            try {
+                const file = await datasetStore.getFile(req.params.fileId, req.user?.userId);
+                const ascii = file.fileName.replace(/[^\x20-\x7e]/g, '_').replace(/"/g, '');
+                res.setHeader('Content-Type', file.mimeType || 'application/octet-stream');
+                res.setHeader('Content-Length', file.buffer.length);
+                res.setHeader('Content-Disposition', `attachment; filename="${ascii}"; filename*=UTF-8''${encodeURIComponent(file.fileName)}`);
+                res.setHeader('Cache-Control', 'private, no-store');
+                res.end(file.buffer);
+            } catch (err) {
+                if (err instanceof AppError) return res.status(err.statusCode).json({ error: err.message });
+                console.error('[datasetFile] failed:', err?.message);
+                res.status(500).json({ error: 'Download failed.' });
             }
         }
     );
@@ -181,8 +231,9 @@ cds.on('bootstrap', app => {
         requireAuth,
         streamLimiter,
         (req, res) => runStream(req, res, 'streamChatMessage', { requireSession: true },
-            (srv, p, onChunk) => srv.generateStream(
-                p.sessionId, p.modelId, p.prompt, p.category, p.extractedText, onChunk, req.user?.userId
+            (srv, p, onChunk, onReset) => srv.generateStream(
+                p.sessionId, p.modelId, p.prompt, p.category, p.extractedText, onChunk, req.user?.userId,
+                { onReset, regenerate: p.regenerate, editMessageId: p.editMessageId, webSearch: p.webSearch }
             ))
     );
 
@@ -191,10 +242,15 @@ cds.on('bootstrap', app => {
         requireAuth,
         streamLimiter,
         (req, res) => runStream(req, res, 'streamComparison', { requireSession: false },
-            (srv, p, onChunk) => srv.generateStreamNoSession(
-                p.modelId, p.prompt, p.category, p.extractedText, onChunk, req.user?.userId, p.connectionId
+            (srv, p, onChunk, onReset) => srv.generateStreamNoSession(
+                p.modelId, p.prompt, p.category, p.extractedText, onChunk, req.user?.userId, p.connectionId,
+                { onReset, webSearch: p.webSearch }
             ))
     );
+
+    datasetStore.startHousekeeping();
+    setInterval(() => require('./lib/files/images').purgeExpiredImages()
+        .catch(err => console.error('[Images] purge failed:', err?.message)), 60 * 60 * 1000).unref();
 
     // ── Health check ───────────────────────────────────────────────────────────
     app.get('/health', (_req, res) => {

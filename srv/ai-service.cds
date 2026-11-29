@@ -6,8 +6,9 @@ service AIService {
     entity ChatSessions as
         projection on db.ChatSessions
         excluding {
-            functionalspec
-        }; // never expose full spec in list queries
+            functionalspec,
+            memorySummary
+        }; // never expose full spec / memory in list queries
 
     entity ChatMessages as projection on db.ChatMessages;
 
@@ -43,6 +44,15 @@ service AIService {
         expiresIn    : Integer; // seconds
     }
 
+    type ChatSearchResult {
+        sessionId : UUID;
+        title     : String;
+        snippet   : String;   // null when only the title matched
+        role      : String;
+        messageId : UUID;
+        createdAt : Timestamp;
+    }
+
     type ConnectionStatus {
         connected : Boolean;
         message   : String;
@@ -58,6 +68,8 @@ service AIService {
     action resetPassword(username: String, otp: String, newPassword: String)                        returns String;
     action getChatSessions()                                                                        returns array of ChatSessions;
     action getChatMessages(sessionId: UUID)                                                         returns array of ChatMessages;
+    // Search the caller's chats: titles and message text (case-insensitive, max 50 hits).
+    action searchChats(query: String)                                                               returns array of ChatSearchResult;
     // Names of the active, admin-maintained BTP Destinations the "Connect to SAP
     // System" dropdown should offer. Each name must match a real Destination
     // configured in the BTP cockpit.

@@ -18,6 +18,8 @@ entity ChatSessions : cuid, managed {
     title         : String(100);
     selectedModel : String(50);
     functionalspec: LargeString;  // excluded from service projection list queries
+    memorySummary : LargeString;  // running summary of older messages (MemoryService)
+    summarizedCount : Integer default 0; // how many of the oldest messages the summary covers
 }
 
 entity ChatMessages : cuid, managed {
@@ -45,4 +47,53 @@ entity Destinations : cuid, managed {
     name        : String(200) not null; // must match the BTP Destination name exactly
     description : String(255);          // free-text, shown in the dropdown as a hint
     isActive    : Boolean default true;  // inactive destinations are hidden from the dropdown
+}
+// ── Uploaded spreadsheets (any size) ────────────────────────────────────────
+// Internal tables: not exposed through AIService. `content` holds the gzipped
+// column store (see srv/lib/data/store.js); 1 lakh rows is typically 1-10 MB.
+entity Datasets : cuid, managed {
+    userId     : String(255) not null;
+    fileName   : String(255);
+    kind       : String(10);          // xlsx | csv
+    sheetCount : Integer;
+    rowCount   : Integer;
+    sizeBytes  : Integer;
+    content    : LargeBinary;
+    expiresAt  : Timestamp;
+}
+
+// Generated downloads (dataset_export tool)
+entity DatasetFiles : cuid, managed {
+    dataset_ID : UUID;
+    userId     : String(255) not null;
+    fileName   : String(255);
+    mimeType   : String(150);
+    sizeBytes  : Integer;
+    content    : LargeBinary;
+    expiresAt  : Timestamp;
+}
+
+// Background AI row-processing jobs (dataset_ai_process tool)
+entity DatasetJobs : cuid, managed {
+    dataset_ID   : UUID;
+    userId       : String(255) not null;
+    sheet        : String(255);
+    outputColumn : String(100);
+    status       : String(20);         // running | done | failed | cancelled
+    total        : Integer;
+    processed    : Integer;
+    failed       : Integer;
+    message      : String(1000);
+    startedAt    : Timestamp;
+    finishedAt   : Timestamp;
+}
+
+// Images attached to chat messages (vision input). Owner-only, expire after 30 days.
+entity ChatImages : cuid, managed {
+    userId    : String(255) not null;
+    fileName  : String(255);
+    mimeType  : String(50);
+    sizeBytes : Integer;
+    content   : LargeBinary;
+    expiresAt : Timestamp;
 }

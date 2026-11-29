@@ -13,6 +13,10 @@ const { callGemini, callGPT4o, callSAPGenAIHub, callClaude, resolveClaudeModel }
 const { buildPromptWithContext, GLOBAL_SYSTEM_INSTRUCTION } = require('./lib/utils/helpers');
 const { verifyAccessToken, purgeExpiredTokens, ConfigError } = require('./lib/auth/jwt');
 const { executeHttpRequest } = require('@sap-cloud-sdk/http-client');
+const { runWithRequestContext } = require('./lib/data/context');
+const { StreamSink, runWithStream, finishStream } = require('./lib/ai/stream');
+const Memory = require('./lib/handlers/MemoryService');
+const { isUuid } = require('./lib/utils/validation');
 
 const MODEL_IDS = ['gemini', 'gpt4o', 'perplexity', 'claude'];
 
@@ -288,12 +292,12 @@ module.exports = cds.service.impl(async function () {
 
         incrementPromptCount(req.user?.userId);
 
-        const results = await Promise.allSettled([
+        const results = await runWithRequestContext({ userId: req.user?.userId, specText: extractedText }, () => Promise.allSettled([
             callGemini(connectionId, promptWithContext, GLOBAL_SYSTEM_INSTRUCTION),
             callGPT4o(connectionId, promptWithContext, GLOBAL_SYSTEM_INSTRUCTION),
             callSAPGenAIHub(connectionId, promptWithContext, GLOBAL_SYSTEM_INSTRUCTION),
             callClaude(connectionId, prompt, [], claudeModel, extractedText)
-        ]);
+        ]));
 
         return results.map((r, i) =>
             r.status === 'fulfilled' && !r.value.error && r.value.content
@@ -309,40 +313,84 @@ module.exports = cds.service.impl(async function () {
         return AuthService.submitRating(req);
     });
 
+    // ── Chat search (titles + message text) ────────────────────────────────
+    // Users have at most MAX_CHATS_PER_USER sessions × MAX_PROMPTS_PER_SESSION
+    // prompts, so matching in JS is cheap and works the same on HANA and SQLite
+    // (LIKE on NCLOB columns is not portable).
+    this.on('searchChats', async (req) => {
+        await requireJwt(req);
+        const { userId } = req.user;
+        const q = sanitise(req.data.query, 200).trim().toLowerCase();
+        if (q.length < 2) return [];
+        const sessions = await SELECT.from('sap.aigateway.ChatSessions').columns('ID', 'title', 'modifiedAt').where({ userId });
+        if (sessions.length === 0) return [];
+        const byId = new Map(sessions.map(x => [x.ID, x]));
+        const results = [];
+        for (const x of sessions) {
+            if ((x.title || '').toLowerCase().includes(q)) results.push({ sessionId: x.ID, title: x.title, snippet: null, role: null, messageId: null, createdAt: x.modifiedAt });
+        }
+        const messages = await SELECT.from('sap.aigateway.ChatMessages')
+            .columns('ID', 'session_ID', 'role', 'content', 'createdAt')
+            .where({ session_ID: { in: sessions.map(x => x.ID) } });
+        for (const m of messages) {
+            const text = String(m.content || '');
+            const at = text.toLowerCase().indexOf(q);
+            if (at === -1) continue;
+            const start = Math.max(0, at - 60);
+            const snippet = (start > 0 ? '…' : '') + text.slice(start, at + q.length + 80).replace(/\s+/g, ' ') + (at + q.length + 80 < text.length ? '…' : '');
+            results.push({ sessionId: m.session_ID, title: byId.get(m.session_ID)?.title, snippet, role: m.role, messageId: m.ID, createdAt: m.createdAt });
+        }
+        results.sort((x, y) => String(y.createdAt).localeCompare(String(x.createdAt)));
+        return results.slice(0, 50);
+    });
+
     // ── Streaming (no session — comparison screen) ─────────────────────────
-    this.generateStreamNoSession = async function (modelId, prompt, category, extractedText, onChunk, userId, connectionId) {
+    /**
+     * @param {object} [opts]  { onReset, webSearch }
+     */
+    this.generateStreamNoSession = async function (modelId, prompt, category, extractedText, onChunk, userId, connectionId, opts = {}) {
         const safePrompt = sanitise(prompt, MAX_PROMPT_CHARS);
         const safeSpec = sanitise(extractedText, MAX_SPEC_CHARS) || null;
+        const sink = new StreamSink(onChunk, opts.onReset || (() => {}));
         incrementPromptCount(userId); // fire-and-forget
         try {
-            const output = await generateWithValidation(connectionId || null, modelId, safePrompt, [], category, safeSpec);
-            onChunk(output);
+            // [[dataset:…]] / [[image:…]] markers in the attachment text unlock the dataset tools / vision input.
+            const output = await runWithStream(sink, () => runWithRequestContext(
+                { userId, specText: safeSpec, webSearch: opts.webSearch },
+                () => generateWithValidation(connectionId || null, modelId, safePrompt, [], category, safeSpec)
+            ));
+            finishStream(sink, output);
         } catch (err) {
             console.error('[generateStreamNoSession]', err?.message);
+            if (sink.text) sink.reset();
             throw err;
         }
     };
 
     // ── Streaming (with session — active chat) ─────────────────────────────
-    this.generateStream = async function (sessionId, modelId, prompt, category, extractedText, onChunk, userId) {
+    /**
+     * @param {object} [opts]
+     *   onReset        browser should clear the partial answer
+     *   regenerate     re-answer the last user message (it and everything after it is replaced)
+     *   editMessageId  replace this user message (and everything after it) with `prompt`
+     *   webSearch      offer the web_search tool for this message
+     */
+    this.generateStream = async function (sessionId, modelId, prompt, category, extractedText, onChunk, userId, opts = {}) {
         const crypto = require('crypto');
-        const safePrompt = sanitise(prompt, MAX_PROMPT_CHARS);
+        let safePrompt = sanitise(prompt, MAX_PROMPT_CHARS);
         const safeSpec = sanitise(extractedText, MAX_SPEC_CHARS) || null;
         // Without a verified owner the session lookup below would not be scoped
         // (an undefined value in a where-clause is ignored) — refuse outright.
         if (!userId) throw new AppError(401, 'Authentication required.');
+        if (opts.editMessageId && !isUuid(opts.editMessageId)) throw new AppError(400, 'Invalid message id.');
 
         let session, messagesData;
         const reservedAt = new Date().toISOString();
 
         // ── Atomically reserve a prompt "slot" ──────────────────────────────
-        // The old code checked the count *before* the LLM call but only
-        // inserted the user's message *after* it finished (which can take
-        // minutes) — two concurrent prompts in the same session could both
-        // read the same pre-call count and both slip past MAX_PROMPTS_PER_SESSION.
-        // Locking the session row, re-checking, and inserting the message all
-        // happen here in one short transaction (milliseconds), closing that
-        // window, instead of holding a lock for the entire LLM round-trip.
+        // Locking the session row, re-checking, (for edit/regenerate) removing
+        // the replaced messages, and inserting the user message all happen in one
+        // short transaction, so concurrent prompts cannot slip past the limit.
         await cds.tx(async (tx) => {
             // Scoped to the caller: a valid session UUID that belongs to someone
             // else is indistinguishable from one that does not exist.
@@ -356,6 +404,23 @@ module.exports = cds.service.impl(async function () {
                     .where({ session_ID: sessionId })
                     .orderBy('createdAt asc')
             );
+
+            // ── Edit / regenerate: drop the replaced turn and everything after it ──
+            if (opts.editMessageId || opts.regenerate) {
+                const target = opts.editMessageId
+                    ? messagesData.find(m => m.ID === opts.editMessageId && m.role === 'user')
+                    : [...messagesData].reverse().find(m => m.role === 'user');
+                if (!target) throw new AppError(opts.editMessageId ? 404 : 400, opts.editMessageId ? 'Message not found.' : 'There is no message to regenerate.');
+                if (opts.regenerate && !safePrompt) safePrompt = target.content;
+                const idx = messagesData.indexOf(target);
+                const removed = messagesData.slice(idx).map(m => m.ID);
+                await tx.run(DELETE.from('sap.aigateway.ChatMessages').where({ session_ID: sessionId, ID: { in: removed } }));
+                messagesData = messagesData.slice(0, idx);
+                await Memory.invalidateIfNeeded(tx, sessionId, messagesData.length, session);
+                if ((session.summarizedCount || 0) > messagesData.length) { session.memorySummary = null; session.summarizedCount = 0; }
+                console.log(`[AIService] ${opts.regenerate ? 'regenerate' : 'edit'} | sessionId=${sessionId} removed=${removed.length}`);
+            }
+            if (!safePrompt) throw new AppError(400, 'prompt is required.');
 
             const userMessageCount = messagesData.reduce((acc, m) => acc + (m.role === 'user' ? 1 : 0), 0);
             if (userMessageCount >= MAX_PROMPTS_PER_SESSION) {
@@ -375,12 +440,18 @@ module.exports = cds.service.impl(async function () {
 
         const functionalSpec = safeSpec || session.functionalspec || null;
         // messagesData was captured BEFORE the reservation insert above, so it
-        // correctly excludes the current prompt — same semantics as before.
-        const dbHistory = messagesData.map(m => ({ role: m.role, content: m.content }));
+        // excludes the current prompt. Older messages arrive as a running summary.
+        const dbHistory = Memory.buildHistory(session, messagesData);
         const latencyStart = Date.now();
+        const sink = new StreamSink(onChunk, opts.onReset || (() => {}));
 
         try {
-            const output = await generateWithValidation(sessionId, modelId, safePrompt, dbHistory, category, functionalSpec);
+            // Datasets come from this request's attachment or the session's stored spec;
+            // images from both as well (they stay visible for follow-up questions).
+            const output = await runWithStream(sink, () => runWithRequestContext(
+                { userId, specText: functionalSpec, imageText: [safeSpec, session.functionalspec].filter(Boolean).join('\n'), webSearch: opts.webSearch },
+                () => generateWithValidation(sessionId, modelId, safePrompt, dbHistory, category, functionalSpec)
+            ));
             const latency = Date.now() - latencyStart;
             const now = new Date().toISOString();
 
@@ -391,7 +462,8 @@ module.exports = cds.service.impl(async function () {
                 modifiedAt: now, modifiedBy: 'system'
             });
 
-            onChunk(output);
+            finishStream(sink, output);
+            Memory.maybeSummarize(sessionId);   // background: fold older messages into the summary
         } catch (err) {
             // Full detail goes to the log only. What is persisted and shown to the
             // user must never include upstream response bodies, SQL or stack text.
@@ -407,7 +479,7 @@ module.exports = cds.service.impl(async function () {
                 createdAt: now, createdBy: 'system',
                 modifiedAt: now, modifiedBy: 'system'
             });
-            onChunk(errMsg);
+            finishStream(sink, errMsg);
         }
     };
 });

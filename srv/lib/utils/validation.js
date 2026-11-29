@@ -24,8 +24,12 @@ function parseChatRequest(body, { requireSession }) {
         throw new AppError(400, 'Unsupported or missing modelId.');
     }
 
-    if (typeof b.prompt !== 'string' || !b.prompt.trim()) throw new AppError(400, 'prompt is required.');
-    if (b.prompt.length > MAX_PROMPT_CHARS) {
+    const regenerate = b.regenerate === true;
+    if (!regenerate && (typeof b.prompt !== 'string' || !b.prompt.trim())) throw new AppError(400, 'prompt is required.');
+    if (b.prompt != null && typeof b.prompt !== 'string') throw new AppError(400, 'prompt must be text.');
+    if (b.editMessageId != null && !isUuid(b.editMessageId)) throw new AppError(400, 'Invalid editMessageId.');
+    if ((regenerate || b.editMessageId) && !requireSession) throw new AppError(400, 'Regenerate / edit need a chat session.');
+    if (b.prompt && b.prompt.length > MAX_PROMPT_CHARS) {
         throw new AppError(400, `prompt is too long (max ${MAX_PROMPT_CHARS.toLocaleString('en-US')} characters).`);
     }
 
@@ -39,7 +43,10 @@ function parseChatRequest(body, { requireSession }) {
     return {
         sessionId:     requireSession ? b.sessionId : null,
         modelId:       b.modelId.toLowerCase(),
-        prompt:        b.prompt,
+        prompt:        b.prompt || '',
+        regenerate,
+        editMessageId: b.editMessageId || null,
+        webSearch:     b.webSearch === true,
         category:      b.category ?? undefined,
         extractedText: b.extractedText ? b.extractedText.slice(0, MAX_SPEC_CHARS) : null,
         connectionId:  b.connectionId || null

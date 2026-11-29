@@ -13,13 +13,20 @@ const GLOBAL_SYSTEM_INSTRUCTION =
 const GENERAL_SYSTEM_INSTRUCTION =
     'You have access to tools for the connected SAP system. Use them to answer the user\'s request, ' +
     'then explain the result in plain language. Do not force output into ABAP code blocks unless the ' +
-    'user explicitly asks you to generate code.';
+    'user explicitly asks you to generate code. ' +
+    'Rich output you can use when it helps the user (the chat renders it): ' +
+    '(1) charts — a fenced ```chart block containing JSON {"type":"bar"|"line"|"area"|"pie","title":"…","xKey":"<field>",' +
+    '"series":[{"key":"<field>","label":"…"}],"data":[{…},…],"stacked":false}, at most 200 data points, numbers as numbers; ' +
+    '(2) diagrams — a fenced ```mermaid block (flowchart, sequenceDiagram, erDiagram, gantt…); ' +
+    '(3) math — $inline$ or $$display$$ LaTeX. ' +
+    'If a web_search tool is available, use it for anything current or version-specific and cite sources as markdown links.';
 
 // ── Limits ────────────────────────────────────────────────────────────────────
 const MAX_RETRIES              = 2;
 const MAX_CHATS_PER_USER       = 10;
 const MAX_PROMPTS_PER_SESSION  = 20;
-const MAX_HISTORY_MESSAGES     = 6;
+// Last messages sent word-for-word (older ones are summarised, see MemoryService) + the summary pair.
+const MAX_HISTORY_MESSAGES     = 14;
 const CHARS_PER_TOKEN          = 4;
 const MAX_INPUT_TOKENS         = 60_000;
 const GPT_MAX_INPUT_TOKENS     = 10_000;
@@ -36,9 +43,14 @@ const CLAUDE_MODEL_COMPLEX = 'claude-opus-4-6';
 const GENHUB_CLAUDE_DEPLOYMENT = 'dacd7fd5faf9cdb9';
 const GENHUB_GEMINI_DEPLOYMENT = 'da91e1d34210e9fb';
 const GENHUB_GPT_DEPLOYMENT    = 'd905723f4f0b8b08';
+// Azure OpenAI API version for the GPT deployment. Newer models may only stream
+// token-by-token on newer versions — override with GPT_API_VERSION (no code change).
+const GENHUB_GPT_API_VERSION   = process.env.GPT_API_VERSION || '2024-02-15-preview';
 
 // ── File upload ───────────────────────────────────────────────────────────────
-const MAX_FILE_SIZE_BYTES = 10 * 1024 * 1024; // 10 MB — must match frontend (src/lib/attachments.ts)
+// 100 MB covers 10+ lakh-row workbooks. Must match the frontend (src/lib/attachments.ts).
+// Override with UPLOAD_MAX_MB in the CF environment.
+const MAX_FILE_SIZE_BYTES = (Number(process.env.UPLOAD_MAX_MB) || 100) * 1024 * 1024;
 const MIME_PDF  = 'application/pdf';
 const MIME_DOCX = 'application/vnd.openxmlformats-officedocument.wordprocessingml.document';
 const MIME_XLSX = 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet';
@@ -59,6 +71,58 @@ const SPREADSHEET_LIMITS = {
     MAX_ROWS_PER_SHEET: 5_000,
     MAX_COLS:           100,
     MAX_CELL_CHARS:     500
+};
+
+// ── Conversation memory (MemoryService) ───────────────────────────────────────
+const MEMORY = {
+    RECENT_MESSAGES:       10,      // kept verbatim; older messages are folded into the summary
+    MIN_BATCH:             2,       // summarise once at least this many messages left the window
+    SUMMARY_MAX_WORDS:     450,
+    MAX_CHARS_PER_MESSAGE: 6_000,   // long code answers are clipped for the summariser
+    MAX_INPUT_CHARS:       80_000
+};
+
+// ── Large datasets (xlsx / csv) ───────────────────────────────────────────────
+// Every row of an uploaded spreadsheet is parsed into a compact column store on
+// the server. The model gets a profile + sample and answers with exact
+// computations through the dataset_* tools instead of reading raw rows.
+const envNum = (name, def) => (Number.isFinite(Number(process.env[name])) && process.env[name] !== '' && process.env[name] !== undefined
+    ? Number(process.env[name]) : def);
+
+const DATASET = {
+    // parsing
+    MAX_SHEETS:          20,
+    MAX_ROWS_PER_SHEET:  1_048_576,                         // Excel's own row limit
+    MAX_COLS:            500,
+    MAX_CELLS:           envNum('DATASET_MAX_CELLS', 40_000_000),   // memory guard across all sheets of one file
+    MAX_CELL_CHARS:      32_767,                            // Excel's own cell limit
+    PARSE_TIMEOUT_MS:    envNum('DATASET_PARSE_TIMEOUT_MS', 600_000),
+    // what the model sees in the prompt
+    INLINE_MAX_ROWS:     1_000,                             // small sheets are still sent in full …
+    INLINE_MAX_CHARS:    60_000,                            // … as long as they fit this budget
+    PROFILE_MAX_CHARS:   16_000,
+    SAMPLE_ROWS:         12,
+    // tool output (kept small: GPT gets ~10k tokens of context in total)
+    TOOL_MAX_ROWS:       200,
+    TOOL_DEFAULT_ROWS:   50,
+    TOOL_RESULT_MAX_CHARS: 9_000,
+    TOOL_CELL_CHARS:     200,
+    MAX_GROUPS_RETURNED: 500,
+    // storage
+    TTL_DAYS:            envNum('DATASET_TTL_DAYS', 30),
+    MAX_PER_USER:        envNum('DATASET_MAX_PER_USER', 25),
+    CACHE_MB:            envNum('DATASET_CACHE_MB', 512),   // in-memory LRU; evicted datasets reload from the DB
+    // exports
+    EXPORT_MAX_ROWS:     1_048_575,
+    EXPORT_TTL_HOURS:    envNum('DATASET_EXPORT_TTL_HOURS', 72),
+    // AI row-by-row jobs
+    AI_MAX_ROWS:         envNum('DATASET_AI_MAX_ROWS', 200_000),
+    AI_BATCH_MAX_ROWS:   50,
+    AI_BATCH_MAX_CHARS:  12_000,
+    AI_CONCURRENCY:      envNum('DATASET_AI_CONCURRENCY', 4),
+    AI_CELL_CHARS:       2_000,
+    // PII: values in tool output the user did not explicitly keep are masked
+    REDACT_PII:          process.env.DATASET_REDACT_PII !== 'false'
 };
 
 // ── Chat request validation ───────────────────────────────────────────────────
@@ -148,11 +212,11 @@ module.exports = {
     GPT_MAX_INPUT_TOKENS, CLAUDE_MAX_INPUT_TOKENS,
     MAX_OUTPUT_TOKENS_GPT, MAX_OUTPUT_TOKENS_CLAUDE,
     CLAUDE_MODEL_SIMPLE, CLAUDE_MODEL_COMPLEX,
-    GENHUB_CLAUDE_DEPLOYMENT, GENHUB_GEMINI_DEPLOYMENT, GENHUB_GPT_DEPLOYMENT,
+    GENHUB_CLAUDE_DEPLOYMENT, GENHUB_GEMINI_DEPLOYMENT, GENHUB_GPT_DEPLOYMENT, GENHUB_GPT_API_VERSION,
     MAX_PROMPT_CHARS, MAX_SPEC_CHARS, CLAUDE_MAX_SPEC_CHARS, MAX_TITLE_CHARS, MAX_SEED_MESSAGES, ALLOWED_MODEL_IDS, ALLOWED_CATEGORIES,
     MAX_FILE_SIZE_BYTES, ALLOWED_MIME_TYPES,
     MIME_PDF, MIME_DOCX, MIME_XLSX, CSV_MIME_TYPES,
-    MAX_EXTRACTED_CHARS, EXTRACT_TIMEOUT_MS, MAX_PDF_PAGES, MAX_PII_ITEMS, SPREADSHEET_LIMITS,
+    MAX_EXTRACTED_CHARS, EXTRACT_TIMEOUT_MS, MAX_PDF_PAGES, MAX_PII_ITEMS, SPREADSHEET_LIMITS, DATASET, MEMORY,
     MAX_FAILED_LOGINS, ACCOUNT_LOCK_DURATION, OTP_EXPIRY_MINUTES,
     BCRYPT_ROUNDS, ALLOWED_EMAIL_DOMAIN,
     ABAP_IGNORE_PHRASES, GITHUB_BASE, SAP_RELEASE_VERSION,

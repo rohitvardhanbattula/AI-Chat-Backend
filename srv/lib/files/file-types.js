@@ -3,7 +3,11 @@ const path = require('path');
 const { AppError } = require('../utils/errors');
 const { MIME_PDF, MIME_DOCX, MIME_XLSX, CSV_MIME_TYPES } = require('../utils/constants');
 
-const SUPPORTED_MESSAGE = 'Only PDF, DOCX, XLSX and CSV files are allowed.';
+const SUPPORTED_MESSAGE = 'Only PDF, DOCX, XLSX, CSV and image (PNG, JPG, WEBP, GIF) files are allowed.';
+const IMAGE_EXT  = { '.png': 'png', '.jpg': 'jpeg', '.jpeg': 'jpeg', '.webp': 'webp', '.gif': 'gif' };
+const IMAGE_MIME = { 'image/png': 'png', 'image/jpeg': 'jpeg', 'image/jpg': 'jpeg', 'image/webp': 'webp', 'image/gif': 'gif' };
+const IMAGE_KINDS = new Set(['png', 'jpeg', 'webp', 'gif']);
+const isImageKind = kind => IMAGE_KINDS.has(kind);
 const LEGACY_XLS_MESSAGE =
     'Legacy .xls files are not supported. Open the file in Excel, choose "Save As" → ".xlsx" and upload that instead.';
 
@@ -17,6 +21,8 @@ function resolveFileKind(originalName, mimeType) {
     const ext  = path.extname(originalName || '').toLowerCase();
     const mime = (mimeType || '').toLowerCase();
 
+    if (IMAGE_MIME[mime]) return IMAGE_MIME[mime];
+    if (IMAGE_EXT[ext] && GENERIC_MIMES.has(mime)) return IMAGE_EXT[ext];
     if (mime === MIME_PDF)  return 'pdf';
     if (mime === MIME_DOCX) return 'docx';
     if (mime === MIME_XLSX) return 'xlsx';
@@ -48,6 +54,11 @@ function assertContentMatchesKind(kind, buffer) {
         if (buffer.length < 4 || !buffer.subarray(0, 4).equals(ZIP_MAGIC)) throw mismatch();
         return;
     }
+    if (isImageKind(kind)) {
+        const { sniffImage } = require('./images');
+        if (!sniffImage(buffer)) throw mismatch();
+        return;
+    }
     if (kind === 'csv') {
         // A "CSV" containing NUL bytes is a renamed binary file (UTF-16 is handled
         // by the BOM check in the CSV reader before this matters, so allow it).
@@ -57,4 +68,4 @@ function assertContentMatchesKind(kind, buffer) {
     }
 }
 
-module.exports = { resolveFileKind, unsupportedTypeError, assertContentMatchesKind, SUPPORTED_MESSAGE };
+module.exports = { resolveFileKind, unsupportedTypeError, assertContentMatchesKind, isImageKind, SUPPORTED_MESSAGE };

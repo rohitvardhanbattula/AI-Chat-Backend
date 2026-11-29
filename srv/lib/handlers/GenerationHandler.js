@@ -3,6 +3,7 @@ const { callGemini, callClaude, callGPT4o, callSAPGenAIHub, resolveClaudeModel }
 const { performValidation } = require('../abap/validation');
 const { buildPromptWithContext, buildRetryPrompt, buildFinalReport, GLOBAL_SYSTEM_INSTRUCTION, GENERAL_SYSTEM_INSTRUCTION } = require('../utils/helpers');
 const { MAX_RETRIES, CLAUDE_MODEL_SIMPLE } = require('../utils/constants');
+const { getStreamSink } = require('../ai/stream');
 
 // A response that isn't even ABAP-shaped (no fence, no ABAP keywords — see
 // validation.js's RE_ABAP_KEYWORDS_QUICK salvage) means the model ignored the
@@ -58,7 +59,8 @@ async function generateWithValidation(sessionId, modelId, prompt, history, categ
     }
 
     while (attempt < MAX_RETRIES) {
-        //console.log("entry");
+        // A retry replaces the previous attempt on screen (the browser gets a 'reset' event).
+        if (attempt > 0) getStreamSink()?.reset();
         const generatedText = await callModel(currentPrompt, internalHistory, attempt > 0);
 
         const validation = performValidation(generatedText);

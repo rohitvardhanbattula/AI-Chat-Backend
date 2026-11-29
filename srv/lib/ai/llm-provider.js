@@ -3,6 +3,10 @@ const cds = require('@sap/cds');
 const { executeHttpRequest } = require('@sap-cloud-sdk/http-client');
 const mcpBridge = require('../abap/adt-mcp-bridge');
 const { routeRelevantTools } = require('../../tool-router'); // Dynamic Tool Retrieval
+const { DATASET_TOOLS, isDatasetTool, executeDatasetTool } = require('../data/tools');
+const { getDatasetContext, getRequestContext } = require('../data/context');
+const { WEB_SEARCH_TOOL, executeWebSearch } = require('./web-search');
+const { getStreamSink, readAnthropicStream, readOpenAIStream, readAll } = require('./stream');
 const {
     getCachedDestination, trimContext, truncateSpec, splitToolTurns, normaliseClaudeHistory,
     GLOBAL_SYSTEM_INSTRUCTION, resolveClaudeModel,
@@ -11,7 +15,7 @@ const {
     MAX_OUTPUT_TOKENS_CLAUDE, CLAUDE_MODEL_SIMPLE, GENHUB_GPT_DEPLOYMENT
 } = require('../utils/helpers');
 
-const { CHARS_PER_TOKEN, MAX_INPUT_TOKENS, CLAUDE_MAX_SPEC_CHARS } = require('../utils/constants');
+const { CHARS_PER_TOKEN, MAX_INPUT_TOKENS, CLAUDE_MAX_SPEC_CHARS, GENHUB_GPT_API_VERSION } = require('../utils/constants');
 
 // Re-export resolveClaudeModel so callers that import it from here continue to work
 module.exports.resolveClaudeModel = resolveClaudeModel;
@@ -60,6 +64,60 @@ async function withTransientRetry(label, fn, { retries = 2, baseDelayMs = 1500 }
 function capToolResult(text) {
     if (typeof text !== 'string' || text.length <= MAX_TOOL_RESULT_CHARS) return text;
     return `${text.slice(0, MAX_TOOL_RESULT_CHARS)}\n[RESULT TRUNCATED — ${text.length - MAX_TOOL_RESULT_CHARS} more characters omitted. Ask for a narrower query if you need the rest.]`;
+}
+
+// ─── Attachments & streaming helpers ──────────────────────────────────────────
+/** Images attached to the current request (see lib/data/context.js). */
+const currentImages = () => getRequestContext()?.images || [];
+
+/**
+ * POST to GenAI Hub and return the response body as a stream. Error bodies of
+ * stream requests arrive as streams too — read them so logs stay useful.
+ */
+async function postGenHubStream(url, data, timeout) {
+    try {
+        const res = await executeHttpRequest(
+            { destinationName: 'GENERATIVE_AI_HUB' },
+            { method: 'POST', url, headers: { 'Content-Type': 'application/json', 'AI-Resource-Group': 'default' }, data, timeout, responseType: 'stream' },
+            { fetchCsrfToken: false }
+        );
+        return res.data;
+    } catch (err) {
+        if (err?.response?.data) err.response.data = await readAll(err.response.data).catch(() => undefined);
+        throw err;
+    }
+}
+
+/**
+ * Stream when a sink is active. If streaming fails before any text reached the
+ * user (e.g. the deployment has no streaming endpoint), fall back to the normal
+ * request once; if it fails mid-answer, roll the partial text back and rethrow
+ * so the caller's retry/fallback starts clean.
+ */
+/** One streaming attempt: on failure, take back whatever this attempt showed. */
+async function attemptStream(sink, fn) {
+    const mark = sink.mark();
+    try {
+        return await fn();
+    } catch (err) {
+        sink.rollbackTo(mark);
+        throw err;
+    }
+}
+
+async function streamOrPlain(label, streamFn, plainFn) {
+    const sink = getStreamSink();
+    if (!sink) return plainFn();
+    const mark = sink.mark();
+    try {
+        return await streamFn(sink);
+    } catch (err) {
+        if (sink.mark() !== mark) { sink.rollbackTo(mark); throw err; }
+        console.warn(`[${label}] streaming failed before output, using non-streaming request: ${describeError(err)}`);
+        const res = await plainFn();
+        sink.delta(res.content);
+        return res;
+    }
 }
 
 // ─── Agentic tool loop ────────────────────────────────────────────────────────
@@ -138,11 +196,31 @@ async function agenticToolLoop(sessionId, prompt, systemInstruction, history, pr
     // It is captured here and reused across every iteration of the while-loop
     // so the router is never called more than once per user turn.
 
+    // ── Spreadsheet dataset tools ─────────────────────────────────────────────
+    // Independent of the SAP connection: whenever the request references an
+    // uploaded dataset (see lib/data/context.js), every model can query all rows.
+    const datasetCtx = getDatasetContext();
+    if (datasetCtx) {
+        tools = [...tools.filter(t => !isDatasetTool(t.name)), ...DATASET_TOOLS];
+    }
+    // ── Web search (user switched it on for this message) ─────────────────────
+    const requestCtx = getRequestContext();
+    if (requestCtx?.webSearch) {
+        tools = [...tools.filter(t => t.name !== WEB_SEARCH_TOOL.name), WEB_SEARCH_TOOL];
+    }
+
+    // When streaming, text written before a tool call ("Let me check the data…")
+    // has already reached the user, so the stored answer keeps every step's text.
+    const sink = getStreamSink();
+    const streamedParts = [];
+
     while (toolLoopCount < MAX_TOOL_LOOPS) {
+        if (sink && toolLoopCount > 0) sink.separate();
         const response = await providerCallFn(prompt, systemInstruction, currentHistory, tools);
+        if (sink && response.content) streamedParts.push(response.content);
 
         if (!response.toolCalls || response.toolCalls.length === 0) {
-            return response.content;
+            return sink ? streamedParts.join('\n\n') : response.content;
         }
 
         const toolResults = [];
@@ -179,7 +257,11 @@ async function agenticToolLoop(sessionId, prompt, systemInstruction, history, pr
             }
 
             totalToolCalls++;
-            const resultText = await mcpBridge.executeTool(sessionId, call.name, call.arguments);
+            const resultText = isDatasetTool(call.name)
+                ? await executeDatasetTool(datasetCtx, call.name, call.arguments)
+                : call.name === WEB_SEARCH_TOOL.name
+                    ? await executeWebSearch(call.arguments)
+                    : await mcpBridge.executeTool(sessionId, call.name, call.arguments);
 
             if (isToolErrorResult(resultText)) {
                 failureCounts.set(signature, priorFailures + 1);
@@ -219,7 +301,9 @@ async function agenticToolLoop(sessionId, prompt, systemInstruction, history, pr
         `Here are the raw tool outcomes:\n\n${toolDigest}`;
 
     try {
+        sink?.separate();
         const summaryResponse = await providerCallFn(summaryPrompt, systemInstruction, [], []);
+        if (sink) return [...streamedParts, summaryResponse.content].filter(Boolean).join('\n\n');
         return summaryResponse.content || summaryPrompt;
     } catch {
         return `I ran out of steps before completing your request. Here is what I found:\n\n${toolDigest}`;
@@ -248,7 +332,7 @@ async function callGeminiViaGenHub(prompt, systemInstruction, history = [], tool
             }
             return { role: m.role === 'assistant' ? 'model' : 'user', parts: [{ text: m.content || '' }] };
         }),
-        { role: 'user', parts: [{ text: safePrompt }] }
+        { role: 'user', parts: [{ text: safePrompt }, ...currentImages().map(img => ({ inlineData: { mimeType: img.mimeType, data: img.base64 } }))] }
     ];
 
     const response = await executeHttpRequest(
@@ -273,6 +357,7 @@ async function callGeminiViaGenHub(prompt, systemInstruction, history = [], tool
         id: p.functionCall.name, name: p.functionCall.name, arguments: p.functionCall.args
     }));
 
+    getStreamSink()?.delta(text);
     return { content: text, toolCalls: functionCalls.length > 0 ? functionCalls : null };
 }
 
@@ -313,7 +398,9 @@ async function callGemini(sessionId, prompt, systemInstruction, history = []) {
     } catch (hubErr) {
         console.warn('callGemini: GenAI Hub failed, falling back to Vertex AI:', hubErr?.message);
         try {
+            getStreamSink()?.reset();
             const content = await callGeminiViaVertexAI(prompt, systemInstruction, history);
+            getStreamSink()?.delta(content);
             return { modelId: 'gemini', content, latency: Date.now() - start };
         } catch (fallbackErr) {
             console.error('callGemini: Vertex AI fallback also failed:', fallbackErr?.message);
@@ -420,7 +507,17 @@ function buildClaudeMessages(prompt, history, maxTokens) {
         prompt, normaliseClaudeHistory(base), Math.max(1_000, maxTokens - cost(keptTools))
     );
     const chat   = normaliseClaudeHistory([...trimmed, { role: 'user', content: safePrompt }]);
-    const prompt_ = chat[chat.length - 1];
+    let prompt_ = chat[chat.length - 1];
+    const images = currentImages();
+    if (images.length) {
+        prompt_ = {
+            role: 'user',
+            content: [
+                ...images.map(img => ({ type: 'image', source: { type: 'base64', media_type: img.mimeType, data: img.base64 } })),
+                { type: 'text', text: prompt_.content }
+            ]
+        };
+    }
 
     return [...applyCacheBreakpoint(chat.slice(0, -1)), prompt_, ...sanitiseHistoryForClaude(keptTools)];
 }
@@ -460,31 +557,46 @@ async function callClaudeViaGenHubInner(functionalSpec) {
             body.tools = mcpToolsToClaudeFormat(tools);
         }
 
-        const response = await withTransientRetry('callClaude:genhub', () => executeHttpRequest(
-            { destinationName: 'GENERATIVE_AI_HUB' },
-            {
-                method: 'POST',
-                url: `/inference/deployments/${GENHUB_CLAUDE_DEPLOYMENT}/invoke`,
-                headers: { 'Content-Type': 'application/json', 'AI-Resource-Group': 'default' },
-                data: body,
-                timeout: CLAUDE_TIMEOUT_MS
-            },
-            { fetchCsrfToken: false }
-        ));
-
-        if (response.data?.stop_reason === 'max_tokens') {
-            console.warn(`[callClaude:genhub] output hit max_tokens (${MAX_OUTPUT_TOKENS_CLAUDE}) — response may be cut off`);
-        }
-        const contentBlocks = response.data?.content || [];
-        const text = contentBlocks.filter(b => b.type === 'text').map(b => b.text).join('');
-        const toolUses = contentBlocks.filter(b => b.type === 'tool_use');
-        const toolCalls = toolUses.length > 0
-            ? toolUses.map(b => ({ id: b.id, name: b.name, arguments: b.input }))
-            : null;
-
-        if (!text && !toolCalls) throw new Error('Empty response from Claude via GenAI Hub');
-        return { content: text, toolCalls };
+        const plain = async () => {
+            const response = await withTransientRetry('callClaude:genhub', () => executeHttpRequest(
+                { destinationName: 'GENERATIVE_AI_HUB' },
+                {
+                    method: 'POST',
+                    url: `/inference/deployments/${GENHUB_CLAUDE_DEPLOYMENT}/invoke`,
+                    headers: { 'Content-Type': 'application/json', 'AI-Resource-Group': 'default' },
+                    data: body,
+                    timeout: CLAUDE_TIMEOUT_MS
+                },
+                { fetchCsrfToken: false }
+            ));
+            return parseClaudeResponse(response.data, 'genhub');
+        };
+        const streamed = sink => withTransientRetry('callClaude:genhub:stream', () => attemptStream(sink, async () => {
+            const res = await readAnthropicStream(
+                await postGenHubStream(`/inference/deployments/${GENHUB_CLAUDE_DEPLOYMENT}/invoke-with-response-stream`, body, CLAUDE_TIMEOUT_MS),
+                sink
+            );
+            if (res.stopReason === 'max_tokens') console.warn(`[callClaude:genhub] output hit max_tokens (${MAX_OUTPUT_TOKENS_CLAUDE})`);
+            if (!res.content && !res.toolCalls) throw new Error('Empty response from Claude via GenAI Hub');
+            return res;
+        }), { retries: 1 });
+        return streamOrPlain('callClaude:genhub', streamed, plain);
     };
+}
+
+/** Non-streaming Anthropic response → { content, toolCalls }. */
+function parseClaudeResponse(data, via) {
+    if (data?.stop_reason === 'max_tokens') {
+        console.warn(`[callClaude:${via}] output hit max_tokens (${MAX_OUTPUT_TOKENS_CLAUDE}) — response may be cut off`);
+    }
+    const contentBlocks = data?.content || [];
+    const text = contentBlocks.filter(b => b.type === 'text').map(b => b.text).join('');
+    const toolUses = contentBlocks.filter(b => b.type === 'tool_use');
+    const toolCalls = toolUses.length > 0
+        ? toolUses.map(b => ({ id: b.id, name: b.name, arguments: b.input }))
+        : null;
+    if (!text && !toolCalls) throw new Error(`Empty response from Claude (${via})`);
+    return { content: text, toolCalls };
 }
 
 // Inner provider fn used by agenticToolLoop for Claude via direct API key
@@ -498,7 +610,7 @@ async function callClaudeViaApiKeyInner(model, functionalSpec, apikey, category)
             body.tools = mcpToolsToClaudeFormat(tools);
         }
 
-        const data = await withTransientRetry('callClaude:api', async () => {
+        const callApi = async (stream) => {
             const response = await fetch('https://api.anthropic.com/v1/messages', {
                 method: 'POST',
                 headers: {
@@ -507,7 +619,7 @@ async function callClaudeViaApiKeyInner(model, functionalSpec, apikey, category)
                     'anthropic-beta': 'prompt-caching-2024-07-31',
                     'content-type': 'application/json'
                 },
-                body: JSON.stringify(body),
+                body: JSON.stringify(stream ? { ...body, stream: true } : body),
                 signal: AbortSignal.timeout(CLAUDE_TIMEOUT_MS)
             });
 
@@ -518,23 +630,18 @@ async function callClaudeViaApiKeyInner(model, functionalSpec, apikey, category)
                     retryAfter: Number(response.headers.get('retry-after')) || 0
                 });
             }
-            return response.json();
-        });
-
-        if (data?.stop_reason === 'max_tokens') {
-            console.warn(`[callClaude:api] output hit max_tokens (${MAX_OUTPUT_TOKENS_CLAUDE}) — response may be cut off`);
-        }
-        const contentBlocks = data?.content || [];
-        const text = contentBlocks.filter(b => b.type === 'text').map(b => b.text).join('');
-        const toolUses = contentBlocks.filter(b => b.type === 'tool_use');
-        const toolCalls = toolUses.length > 0
-            ? toolUses.map(b => ({ id: b.id, name: b.name, arguments: b.input }))
-            : null;
-
-        if (!text && !toolCalls) throw new Error('Empty response from Claude API');
-        return { content: text, toolCalls };
+            return stream ? response.body : response.json();
+        };
+        const plainApi = async () => parseClaudeResponse(await withTransientRetry('callClaude:api', () => callApi(false)), 'api');
+        const streamedApi = sink => withTransientRetry('callClaude:api:stream', () => attemptStream(sink, async () => {
+            const res = await readAnthropicStream(await callApi(true), sink);
+            if (!res.content && !res.toolCalls) throw new Error('Empty response from Claude API');
+            return res;
+        }), { retries: 1 });
+        return streamOrPlain('callClaude:api', streamedApi, plainApi);
     };
 }
+
 
 async function callClaude(sessionId, prompt, history = [], model = CLAUDE_MODEL_SIMPLE, functionalSpec = null, category = null) {
     const start = Date.now();
@@ -546,12 +653,15 @@ async function callClaude(sessionId, prompt, history = [], model = CLAUDE_MODEL_
     // NOTE: GenHub always calls one fixed deployment (GENHUB_CLAUDE_DEPLOYMENT),
     // so `model` (simple vs complex) has no effect here — it only matters for
     // the direct API-key fallback below, where the model id is sent explicitly.
+    const sink = getStreamSink();
+    const mark = sink ? sink.mark() : 0;
     try {
         const providerFn = await callClaudeViaGenHubInner(functionalSpec);
         const content = await agenticToolLoop(sessionId, prompt, systemInstruction, history, providerFn);
         return { modelId: 'claude', content, latency: Date.now() - start, model: 'genhub-fixed-deployment' };
     } catch (hubErr) {
         console.warn(`callClaude: GenAI Hub failed, falling back to API key | session=${sessionId || 'none'} ${describeError(hubErr)}`);
+        sink?.rollbackTo(mark);
         try {
             const dest = await getCachedDestination('claude_api');
             const apikey = dest.originalProperties?.apikey;
@@ -614,7 +724,10 @@ function buildGPTMessages(systemInstruction, history, prompt) {
         }
     }
 
-    messages.push({ role: 'user', content: prompt });
+    const images = currentImages();
+    messages.push(images.length
+        ? { role: 'user', content: [{ type: 'text', text: prompt }, ...images.map(img => ({ type: 'image_url', image_url: { url: `data:${img.mimeType};base64,${img.base64}` } }))] }
+        : { role: 'user', content: prompt });
     return messages;
 }
 
@@ -630,16 +743,29 @@ function callGPT4oInner(systemInstruction) {
             body.tool_choice = 'auto';
         }
 
-        const response = await executeHttpRequest(
+        const url = `/inference/deployments/${GENHUB_GPT_DEPLOYMENT}/chat/completions?api-version=${GENHUB_GPT_API_VERSION}`;
+        const streamed = sink => withTransientRetry('callGPT:stream', () => attemptStream(sink, async () => {
+            const res = await readOpenAIStream(await postGenHubStream(url, { ...body, stream: true }, CLAUDE_TIMEOUT_MS), sink);
+            if (!res.content && !res.toolCalls) throw new Error('Empty response from GPT');
+            return res;
+        }), { retries: 1 });
+        return streamOrPlain('callGPT', streamed, () => plainGPT(url, body));
+    };
+}
+
+async function plainGPT(url, body) {
+    {
+        const response = await withTransientRetry('callGPT', () => executeHttpRequest(
             { destinationName: 'GENERATIVE_AI_HUB' },
             {
                 method: 'POST',
-                url: `/inference/deployments/${GENHUB_GPT_DEPLOYMENT}/chat/completions?api-version=2024-02-15-preview`,
+                url,
                 headers: { 'Content-Type': 'application/json', 'AI-Resource-Group': 'default' },
-                data: body
+                data: body,
+                timeout: CLAUDE_TIMEOUT_MS
             },
             { fetchCsrfToken: false }
-        );
+        ));
 
         const choice = response.data?.choices?.[0];
         const message = choice?.message || {};
@@ -655,7 +781,7 @@ function callGPT4oInner(systemInstruction) {
 
         if (!text && !toolCalls) throw new Error('Empty response from GPT-4o');
         return { content: text, toolCalls };
-    };
+    }
 }
 
 async function callGPT4o(sessionId, prompt, systemInstruction, history = []) {
@@ -688,6 +814,7 @@ async function callSAPGenAIHub(sessionId, prompt, systemInstruction, history = [
 
         const content = response.choices?.[0]?.message?.content;
         if (!content) throw new Error('Empty response from Perplexity');
+        getStreamSink()?.delta(content);
         return { modelId: 'perplexity', content, latency: Date.now() - start };
     } catch (err) {
         console.error('callSAPGenAIHub error:', err?.message);

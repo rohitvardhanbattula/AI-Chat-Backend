@@ -9,14 +9,21 @@ modules:
     path: .
     parameters:
       buildpack: nodejs_buildpack
-      memory: 512M
-      disk-quota: 1G
+      # 2G: parsing + caching lakh-row datasets (DATASET_CACHE_MB, default 512 MB of it)
+      memory: 2G
+      disk-quota: 2G     # temp space for 100 MB uploads
     build-parameters:
       builder: npm
       ignore:
         - node_modules/
     properties:
       NODE_ENV: production
+      # Tunables for large spreadsheets (see srv/lib/utils/constants.js → DATASET)
+      UPLOAD_MAX_MB: 100
+      DATASET_CACHE_MB: 512
+      DATASET_TTL_DAYS: 30
+      DATASET_AI_MAX_ROWS: 200000
+      DATASET_AI_CONCURRENCY: 4
     requires:
       - name: ai-chatbackendtest-db
       - name: ai-chatbackend-uaa
