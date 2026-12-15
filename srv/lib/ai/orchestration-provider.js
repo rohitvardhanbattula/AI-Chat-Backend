@@ -53,9 +53,15 @@ function modelNameFor(modelId, { complex = false } = {}) {
     return process.env[`ORCH_MODEL_${id.toUpperCase()}`] || DEFAULT_MODELS[id] || DEFAULT_MODELS.gpt4o;
 }
 
-/** GPT-5 / o-series reject custom temperature / max_tokens. */
+/**
+ * GPT-5 and later (gpt-5.x, gpt-6.x …) and o-series are reasoning models: they reject custom
+ * temperature / max_tokens. Override with ORCH_REASONING_MODELS=regex if a new family appears.
+ */
+const RE_REASONING = new RegExp(process.env.ORCH_REASONING_MODELS || '^(gpt-([5-9]|\\d{2,})|o\\d)', 'i');
+const isReasoningModel = name => RE_REASONING.test(String(name || ''));
+
 function modelParams(name) {
-    if (/^(gpt-5|o\d)/i.test(name)) return {};
+    if (isReasoningModel(name)) return {};
     return { max_tokens: MAX_OUTPUT_TOKENS, temperature: 0.3 };
 }
 
@@ -213,4 +219,4 @@ function status() {
     return { enabledFor: [...enabledFor], orchestrationOnly: ORCHESTRATION_ONLY, models: Object.fromEntries(MODEL_KEYS.map(k => [k, modelNameFor(k)])) };
 }
 
-module.exports = { orchestrationProvider, isEnabled, ORCHESTRATION_ONLY, modelNameFor, buildMessages, splitForRequest, buildConfig, toolsToOrchestration, status };
+module.exports = { orchestrationProvider, isEnabled, isReasoningModel, ORCHESTRATION_ONLY, modelNameFor, buildMessages, splitForRequest, buildConfig, toolsToOrchestration, status };

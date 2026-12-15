@@ -331,7 +331,10 @@ async function tryOrchestration(modelId, sessionId, prompt, systemInstruction, h
     try {
         let providerFn = orch.orchestrationProvider(modelId, opts);
         if (opts.noTools) { const inner = providerFn; providerFn = (p, s, h) => inner(p, s, h, []); }
-        return await agenticToolLoop(opts.noTools ? null : sessionId, prompt, systemInstruction, history, providerFn);
+        const started = Date.now();
+        const content = await agenticToolLoop(opts.noTools ? null : sessionId, prompt, systemInstruction, history, providerFn);
+        console.log(`[orchestration:${modelId}] ok | model=${orch.modelNameFor(modelId, opts)} session=${sessionId || 'none'} ms=${Date.now() - started}`);
+        return content;
     } catch (err) {
         if (orch.ORCHESTRATION_ONLY) throw err;
         console.warn(`[orchestration:${modelId}] failed, using direct deployment | session=${sessionId || 'none'} ${describeError(err)}`);
@@ -776,7 +779,7 @@ function callGPT4oInner(systemInstruction) {
         const messages = buildGPTMessages(systemInstruction, safeHistory, safePrompt);
 
         // GPT-5 / o-series reasoning models reject custom temperature and use max_completion_tokens.
-        const isReasoningModel = /^(gpt-5|o\d)/i.test(GPT_MODEL);
+        const isReasoningModel = require('./orchestration-provider').isReasoningModel(GPT_MODEL);
         const body = isReasoningModel
             ? { model: GPT_MODEL, messages, max_completion_tokens: MAX_OUTPUT_TOKENS_GPT }
             : { model: GPT_MODEL, temperature: 0.3, messages, max_tokens: MAX_OUTPUT_TOKENS_GPT };
