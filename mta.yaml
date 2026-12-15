@@ -41,7 +41,11 @@ modules:
       # ── GenAI Hub (patch 2, all off by default — see DEPLOY.md) ─────────
       PROMPT_REGISTRY: "off"                   # on = system prompts from the Prompt Registry
       PROMPT_REGISTRY_SCENARIO: ai-chat
-      USE_ORCHESTRATION: ""                    # e.g. gpt4o  |  gpt4o,gemini  |  all
+      USE_ORCHESTRATION: gpt4o,claude          # e.g. gpt4o  |  gpt4o,gemini  |  all
+      ORCHESTRATION_DEPLOYMENT_ID: d0c5931c11442755
+      ORCH_MODEL_GPT4O: gpt-6.1-sol
+      ORCH_MODEL_CLAUDE: anthropic--claude-4.6-sonnet
+      ORCH_MODEL_CLAUDE_COMPLEX: anthropic--claude-4.8-opus
       ORCH_FALLBACK_MODELS: ""                 # e.g. gemini-2.5-pro,anthropic--claude-4.6-sonnet
       ORCH_MASKING: "off"
       ORCH_FILTERING: "off"
