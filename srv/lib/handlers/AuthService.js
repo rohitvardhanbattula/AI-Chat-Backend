@@ -318,7 +318,18 @@ class AuthService {
         if (!Number.isInteger(r) || r < 1 || r > 5) {
             return req.reject(400, 'Rating must be an integer between 1 and 5.');
         }
-        await INSERT.into('sap.aigateway.Ratings').entries({ userId, modelId, category, rating: r });
+        // Link the rating to the rated answer (only if that answer is in one of the caller's own chats),
+        // so rated answers can be exported as Prompt Optimizer / evaluation data.
+        let linkedMessageId = null;
+        const { messageId } = req.data;
+        if (messageId && /^[0-9a-f-]{36}$/i.test(messageId)) {
+            const msg = await SELECT.one.from('sap.aigateway.ChatMessages').columns('ID', 'session_ID', 'role').where({ ID: messageId });
+            if (msg && msg.role === 'assistant') {
+                const owner = await SELECT.one.from('sap.aigateway.ChatSessions').columns('userId').where({ ID: msg.session_ID });
+                if (owner && String(owner.userId) === String(userId)) linkedMessageId = msg.ID;
+            }
+        }
+        await INSERT.into('sap.aigateway.Ratings').entries({ userId, modelId, category, rating: r, messageId: linkedMessageId });
         return 'Success';
     }
 }

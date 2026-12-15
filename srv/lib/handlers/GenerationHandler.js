@@ -1,101 +1,120 @@
 'use strict';
 const { callGemini, callClaude, callGPT4o, callSAPGenAIHub, resolveClaudeModel } = require('../ai/llm-provider');
 const { performValidation } = require('../abap/validation');
-const { buildPromptWithContext, buildRetryPrompt, buildFinalReport, GLOBAL_SYSTEM_INSTRUCTION, GENERAL_SYSTEM_INSTRUCTION } = require('../utils/helpers');
-const { MAX_RETRIES, CLAUDE_MODEL_SIMPLE } = require('../utils/constants');
+const { checkOnSapSystem } = require('../abap/sap-check');
+const { buildPromptWithContext, buildRetryPrompt } = require('../utils/helpers');
+const { getSystemInstruction } = require('../ai/prompt-registry');
+const { MAX_RETRIES, CLAUDE_MODEL_SIMPLE, SAP_RELEASE_VERSION, ABAP_TARGET } = require('../utils/constants');
 const { getStreamSink } = require('../ai/stream');
 
-// A response that isn't even ABAP-shaped (no fence, no ABAP keywords — see
-// validation.js's RE_ABAP_KEYWORDS_QUICK salvage) means the model ignored the
-// system instruction outright. That rarely self-corrects with more blind
-// retries, so it gets a tighter budget than the object-validation retry path
-// (deprecated/classic-API fixes), which genuinely benefits from another pass.
-const MAX_FORMAT_RETRIES = 1;
+/**
+ * ABAP generation loop:
+ *
+ *   generate → [offline released-API + parser check] ∥ [compile on the connected SAP system]
+ *            → clean?  return answer + verification footer
+ *            → errors? feed the REAL messages back and regenerate (up to MAX_RETRIES attempts)
+ *
+ * The checks run in code, every time — they do not depend on the model deciding to call a tool.
+ */
 
 function logAttempt(sessionId, modelId, attempt, outcome, extra = {}) {
     console.log(`[GenerationHandler] attempt=${attempt + 1} modelId=${modelId} sessionId=${sessionId || 'none'} outcome=${outcome}` +
         (Object.keys(extra).length ? ` ${JSON.stringify(extra)}` : ''));
 }
 
+/** Markdown footer shown under every ABAP answer: what was verified, and how. */
+function buildVerificationFooter(offline, sap, { exhausted }) {
+    const lines = ['', '---', `**Verification**${exhausted ? ' — issues remained after all fix attempts' : ''}`];
+
+    if (sap.status === 'passed')           lines.push(`- ✅ **Compiled on the connected SAP system:** ${sap.summary}`);
+    else if (sap.status === 'failed')      lines.push(`- ❌ **SAP compiler:** ${sap.summary}`);
+    else if (sap.status === 'unavailable') lines.push(`- ⚠️ **SAP compile check unavailable:** ${sap.summary}`);
+    else                                   lines.push(`- ⚪ **Not compiled on SAP:** ${sap.summary}. Connect an SAP system to have the code compiled before you see it.`);
+
+    const listName = `SAP released-API list (${SAP_RELEASE_VERSION})`;
+    if (!offline.repoErrors.length) lines.push(`- ✅ **${ABAP_TARGET === 'cloud' ? 'ABAP Cloud' : 'API'} check:** no unreleased or deprecated objects found in the ${listName}`);
+    else lines.push(`- ❌ **${listName}:** ${offline.repoErrors.map(e => e.obj).join(', ')}`);
+
+    if (offline.syntaxErrors.length) lines.push(`- ❌ **Offline parser (abaplint):** ${offline.syntaxErrors.length} structural error(s)`);
+
+    if (exhausted) {
+        const details = [offline.internalFeedback, sap.feedback && `### SAP Compiler Errors\n${sap.feedback}`].filter(Boolean).join('\n\n');
+        if (details) lines.push('', '**Remaining issues** (review before using this code)', '', details.replace(/^### /gm, '##### '));
+    }
+    return lines.join('\n');
+}
+
+async function runChecks(sessionId, text) {
+    const [offline, sap] = await Promise.all([
+        performValidation(text),
+        checkOnSapSystem(sessionId, text).catch(err => {
+            console.warn('[GenerationHandler] SAP check failed:', err?.message);
+            return { status: 'unavailable', objects: [], feedback: '', summary: err?.message || 'error' };
+        })
+    ]);
+    return { offline, sap, clean: !offline.isInvalid && sap.status !== 'failed' };
+}
+
 async function generateWithValidation(sessionId, modelId, prompt, history, category, functionalSpec) {
     const normalizedModelId = (modelId || '').toLowerCase();
     const isGeneral = (category || '').toString().toLowerCase() === 'general';
     const claudeModel = resolveClaudeModel(category);
-    const nonClaudeSystemInstruction = isGeneral ? GENERAL_SYSTEM_INSTRUCTION : GLOBAL_SYSTEM_INSTRUCTION;
-    let attempt = 0;
-    let formatRetries = 0;
+    const nonClaudeSystemInstruction = getSystemInstruction(category, normalizedModelId);
     let currentPrompt = normalizedModelId === 'claude' ? prompt : buildPromptWithContext(prompt, functionalSpec);
-    let internalHistory = [...history];
-    //console.log(`[generateWithValidation] sessionId: ${sessionId}, modelId: ${normalizedModelId}, attempt: ${attempt + 1}, prompt length: ${currentPrompt.length}, history length: ${internalHistory.length}`);
+    const internalHistory = [...history];
+
     const callModel = async (p, h, useCheaperModel) => {
         switch (normalizedModelId) {
-            case 'gemini': {
-                const res = await callGemini(sessionId, p, nonClaudeSystemInstruction, h);
-                return res.content;
-            }
+            case 'gemini':
+                return (await callGemini(sessionId, p, nonClaudeSystemInstruction, h)).content;
             case 'claude': {
-                // Retries are refinement passes (fix formatting / swap a
-                // deprecated object), not fresh complex generation — the
-                // cheaper model is usually enough and cuts retry cost.
+                // Fix passes are refinements, not fresh complex generation — the cheaper model is usually enough.
                 const modelForThisCall = useCheaperModel ? CLAUDE_MODEL_SIMPLE : claudeModel;
-                const res = await callClaude(sessionId, p, h, modelForThisCall, functionalSpec, category);
-                return res.content;
+                return (await callClaude(sessionId, p, h, modelForThisCall, functionalSpec, category)).content;
             }
-            case 'gpt4o': {
-                const res = await callGPT4o(sessionId, p, nonClaudeSystemInstruction, h);
-                return res.content;
-            }
-            default: {
-                const res = await callSAPGenAIHub(sessionId, p, nonClaudeSystemInstruction, h);
-                return res.content;
-            }
+            case 'gpt4o':
+                return (await callGPT4o(sessionId, p, nonClaudeSystemInstruction, h)).content;
+            default:
+                return (await callSAPGenAIHub(sessionId, p, nonClaudeSystemInstruction, h)).content;
         }
     };
 
-    // 'general' category is a plain conversational/tool-use flow — skip ABAP validation & retry loop entirely.
-    if (isGeneral) {
-        const generatedText = await callModel(currentPrompt, internalHistory, false);
-        return generatedText;
-    }
+    // 'general' is a conversational / tool-use flow — no ABAP verification loop.
+    if (isGeneral) return callModel(currentPrompt, internalHistory, false);
 
-    while (attempt < MAX_RETRIES) {
-        // A retry replaces the previous attempt on screen (the browser gets a 'reset' event).
-        if (attempt > 0) getStreamSink()?.reset();
+    let last = null;
+    for (let attempt = 0; attempt < MAX_RETRIES; attempt++) {
+        if (attempt > 0) getStreamSink()?.reset();   // a fix pass replaces the previous attempt on screen
         const generatedText = await callModel(currentPrompt, internalHistory, attempt > 0);
+        const checks = await runChecks(sessionId, generatedText);
+        last = { text: generatedText, ...checks };
 
-        const validation = performValidation(generatedText);
-
-        if (!validation.hasAbap) {
-            logAttempt(sessionId, normalizedModelId, attempt, 'no-abap-detected', { formatRetries });
-            if (formatRetries < MAX_FORMAT_RETRIES && attempt < MAX_RETRIES - 1) {
-                internalHistory.push({ role: 'user', content: currentPrompt });
-                internalHistory.push({ role: 'assistant', content: generatedText });
-                currentPrompt = 'You did not wrap your code in ```abap blocks. Your response must start with ```abap and end with ```. Please provide the ABAP code again, correctly wrapped.';
-                attempt++;
-                formatRetries++;
-                continue;
-            }
-            return buildFinalReport(generatedText, 'Failed to generate properly formatted ABAP code after maximum attempts.');
-        }
-
-        if (!validation.isInvalid) {
-            logAttempt(sessionId, normalizedModelId, attempt, 'ok');
+        // A prose answer (explanation, design question) has nothing to compile.
+        if (!checks.offline.hasAbap) {
+            logAttempt(sessionId, normalizedModelId, attempt, 'no-abap');
             return generatedText;
         }
 
-        logAttempt(sessionId, normalizedModelId, attempt, 'invalid-objects', { invalidCount: validation.invalidObjects.length });
-        if (attempt < MAX_RETRIES - 1) {
-            internalHistory.push({ role: 'user', content: currentPrompt });
-            internalHistory.push({ role: 'assistant', content: generatedText });
-            currentPrompt = buildRetryPrompt(validation.internalFeedback, validation.invalidObjects, attempt + 1);
-            attempt++;
-            continue;
-        }
+        logAttempt(sessionId, normalizedModelId, attempt, checks.clean ? 'clean' : 'issues', {
+            unreleased: checks.offline.repoErrors.length,
+            parserErrors: checks.offline.syntaxErrors.length,
+            sap: checks.sap.status
+        });
 
-        return buildFinalReport(generatedText, validation.internalFeedback.trim());
+        if (checks.clean) return generatedText + buildVerificationFooter(checks.offline, checks.sap, { exhausted: false });
+        if (attempt === MAX_RETRIES - 1) break;
+
+        internalHistory.push({ role: 'user', content: currentPrompt });
+        internalHistory.push({ role: 'assistant', content: generatedText });
+        currentPrompt = buildRetryPrompt({
+            offlineFeedback: checks.offline.internalFeedback,
+            sapFeedback: checks.sap.status === 'failed' ? checks.sap.feedback : '',
+            invalidObjects: checks.offline.invalidObjects,
+            attempt: attempt + 1
+        });
     }
 
-    throw new Error('Maximum retries exhausted without producing valid output.');
+    return last.text + buildVerificationFooter(last.offline, last.sap, { exhausted: true });
 }
 
-module.exports = { generateWithValidation };
+module.exports = { generateWithValidation, buildVerificationFooter, runChecks };

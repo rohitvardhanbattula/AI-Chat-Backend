@@ -35,6 +35,7 @@ entity Ratings : cuid, managed {
     modelId  : String(50);
     category : String(100);
     rating   : Integer;           // 1–5
+    messageId : UUID;             // the rated ChatMessages.ID (null for ratings made before this field existed)
 }
 
 entity RefreshTokens : cuid, managed {

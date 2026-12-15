@@ -1,51 +1,82 @@
 'use strict';
 
-// ── System prompt ─────────────────────────────────────────────────────────────
-const GLOBAL_SYSTEM_INSTRUCTION =
-    'You are an expert SAP developer specializing in ABAP. ' +
-    'CRITICAL RULES: ' +
-    '1. Wrap your ENTIRE response in a single ```abap block. NO EXCEPTIONS. ' +
-    '2. NO CONVERSATION. No apologies, no explanations, no validation logs. Output ONLY code. ' +
-    '3. Replace every obsolete/Classic API/deprecated object with its exact ABAP Cloud Tier 1 equivalent. ' +
-    '4. NEVER delete functionality to avoid errors — provide the modern equivalent. ' +
-    '5. NO PSEUDO-CODE. Write executable, active ABAP code only.';
+// ── System prompts ────────────────────────────────────────────────────────────
+// Override at runtime with ABAP_SYSTEM_PROMPT / GENERAL_SYSTEM_PROMPT (e.g. a version
+// exported from the GenAI Hub Prompt Registry / Prompt Optimizer) without a redeploy.
+const ABAP_TARGET = (process.env.ABAP_TARGET || 'cloud').toLowerCase();   // cloud | classic
 
-const GENERAL_SYSTEM_INSTRUCTION =
-    'You have access to tools for the connected SAP system. Use them to answer the user\'s request, ' +
-    'then explain the result in plain language. Do not force output into ABAP code blocks unless the ' +
-    'user explicitly asks you to generate code. ' +
+const DEFAULT_ABAP_SYSTEM_INSTRUCTION = [
+    'You are a senior SAP ABAP architect. You write production-quality code that compiles on the first try.',
+    '',
+    '## Target',
+    ABAP_TARGET === 'cloud'
+        ? '- ABAP language version: ABAP for Cloud Development (ABAP Cloud, clean core level A). Use ONLY released (Tier 1 / C1) APIs: released CDS views (I_*), released classes/interfaces (CL_*/IF_* with C1 release). Never access classic tables (MARA, VBAK, EKKO, KNA1, BKPF …), never use CALL FUNCTION on unreleased function modules, no WRITE/dynpro/SUBMIT/CALL TRANSACTION.'
+        : '- ABAP language version: Standard ABAP on S/4HANA. Prefer released APIs and CDS views (I_*) over direct table access when an equivalent exists.',
+    '- Modern syntax: inline declarations, NEW/VALUE/CORRESPONDING/COND/SWITCH, string templates, host variables with @ in Open SQL, ABAP SQL with comma-separated field lists.',
+    '- Object orientation: global classes (or RAP behavior implementations) rather than reports with FORM routines. For runnable demos implement IF_OO_ADT_CLASSRUN.',
+    '- Error handling with class-based exceptions (TRY/CATCH, CX_*). No SY-SUBRC checks after method calls that raise exceptions.',
+    '- Naming: Z/Y namespace for custom objects; prefixes lv_/ls_/lt_/lo_ for locals, iv_/is_/it_/rv_ for parameters.',
+    '',
+    '## How to work',
+    '- If an SAP system is connected and tools are available, CHECK before you write: look up the CDS views, classes, tables and fields you intend to use (searchObject, objectStructure, ddicElement, getObjectSource) so names and fields match THIS system. Never invent object or field names.',
+    '- If a lookup tool for released APIs is available (released_api_lookup), use it to find the released successor of any classic object.',
+    '- For a large request, decide the object design first (which classes/CDS/behaviour definitions), then write each object completely. No pseudo-code, no "…", no "add your logic here".',
+    '- Keep all business logic the user asked for. Never delete functionality to make an error go away; replace the offending API with its released equivalent.',
+    '',
+    '## Output format',
+    '1. One or two sentences describing the solution.',
+    '2. Each development object in its own fenced ```abap block (CDS in ```abap too), starting with the full object definition (e.g. CLASS zcl_x DEFINITION PUBLIC FINAL CREATE PUBLIC. … ENDCLASS. CLASS zcl_x IMPLEMENTATION. … ENDCLASS.).',
+    '3. A short "Assumptions" list (system release, names you could not verify, open points). Keep prose short; the code is the product.'
+].join('\n');
+
+const DEFAULT_GENERAL_SYSTEM_INSTRUCTION = [
+    'You are an expert SAP assistant (ABAP, S/4HANA, BTP, functional modules) working for consultants and developers.',
+    'You may have tools for the connected SAP system. When a question is about that system (objects, data, code, dumps, transports), use the tools to get facts before answering and say which object/table you looked at. Never invent object names, field names or numbers; if a tool fails, say so.',
+    'Answer the actual question first, then supporting detail. Be concise; use headings and lists only when they help. Ask one clarifying question only if the request is genuinely ambiguous.',
+    'Do not force output into ABAP code blocks unless code is asked for. When you do write ABAP, follow ABAP Cloud / clean-core rules and modern syntax.',
     'Rich output you can use when it helps the user (the chat renders it): ' +
     '(1) charts — a fenced ```chart block containing JSON {"type":"bar"|"line"|"area"|"pie","title":"…","xKey":"<field>",' +
     '"series":[{"key":"<field>","label":"…"}],"data":[{…},…],"stacked":false}, at most 200 data points, numbers as numbers; ' +
     '(2) diagrams — a fenced ```mermaid block (flowchart, sequenceDiagram, erDiagram, gantt…); ' +
-    '(3) math — $inline$ or $$display$$ LaTeX. ' +
-    'If a web_search tool is available, use it for anything current or version-specific and cite sources as markdown links.';
+    '(3) math — $inline$ or $$display$$ LaTeX.',
+    'If a web_search tool is available, use it for anything current or version-specific and cite sources as markdown links.'
+].join('\n');
+
+const GLOBAL_SYSTEM_INSTRUCTION  = process.env.ABAP_SYSTEM_PROMPT    || DEFAULT_ABAP_SYSTEM_INSTRUCTION;
+const GENERAL_SYSTEM_INSTRUCTION = process.env.GENERAL_SYSTEM_PROMPT || DEFAULT_GENERAL_SYSTEM_INSTRUCTION;
 
 // ── Limits ────────────────────────────────────────────────────────────────────
-const MAX_RETRIES              = 2;
-const MAX_CHATS_PER_USER       = 10;
-const MAX_PROMPTS_PER_SESSION  = 20;
+const MAX_RETRIES              = Number(process.env.MAX_GENERATION_ATTEMPTS) || 3;   // 1 generation + 2 fix passes
+const MAX_CHATS_PER_USER       = Number(process.env.MAX_CHATS_PER_USER) || 10;
+const MAX_PROMPTS_PER_SESSION  = Number(process.env.MAX_PROMPTS_PER_SESSION) || 20;
 // Last messages sent word-for-word (older ones are summarised, see MemoryService) + the summary pair.
 const MAX_HISTORY_MESSAGES     = 14;
 const CHARS_PER_TOKEN          = 4;
-const MAX_INPUT_TOKENS         = 60_000;
-const GPT_MAX_INPUT_TOKENS     = 10_000;
-const CLAUDE_MAX_INPUT_TOKENS  = 15_000;
-const MAX_OUTPUT_TOKENS_GPT    = 4_096;
-const MAX_OUTPUT_TOKENS_CLAUDE = 8_192;   // 4k cut long ABAP programs off mid-block
+// Input budgets per call (system prompt + history + tool results). The deployed models accept
+// 200k+ tokens; these leave headroom for output and keep cost sane. Tune via env.
+const MAX_INPUT_TOKENS         = Number(process.env.MAX_INPUT_TOKENS)        || 120_000;
+const GPT_MAX_INPUT_TOKENS     = Number(process.env.GPT_MAX_INPUT_TOKENS)    || 100_000;
+const CLAUDE_MAX_INPUT_TOKENS  = Number(process.env.CLAUDE_MAX_INPUT_TOKENS) || 120_000;
+const MAX_OUTPUT_TOKENS_GPT    = Number(process.env.MAX_OUTPUT_TOKENS_GPT)    || 16_000;
+const MAX_OUTPUT_TOKENS_CLAUDE = Number(process.env.MAX_OUTPUT_TOKENS_CLAUDE) || 16_000;   // 4k/8k cut long ABAP programs off mid-block
+const MAX_OUTPUT_TOKENS_GEMINI = Number(process.env.MAX_OUTPUT_TOKENS_GEMINI) || 16_000;
 
 // ── Models ────────────────────────────────────────────────────────────────────
-const CLAUDE_MODEL_SIMPLE  = 'claude-sonnet-4-6';
-const CLAUDE_MODEL_COMPLEX = 'claude-opus-4-6';
+const CLAUDE_MODEL_SIMPLE  = process.env.CLAUDE_MODEL_SIMPLE  || 'claude-sonnet-4-6';
+const CLAUDE_MODEL_COMPLEX = process.env.CLAUDE_MODEL_COMPLEX || 'claude-opus-4-6';
 
 // ── GenAI Hub deployment IDs ──────────────────────────────────────────────────
-// Override via environment variables in BTP CF so you never have to redeploy to rotate
-const GENHUB_CLAUDE_DEPLOYMENT = 'dacd7fd5faf9cdb9';
-const GENHUB_GEMINI_DEPLOYMENT = 'da91e1d34210e9fb';
-const GENHUB_GPT_DEPLOYMENT    = 'd905723f4f0b8b08';
+// Override via environment variables in BTP CF (cf set-env + restage) to rotate without a code change.
+const GENHUB_CLAUDE_DEPLOYMENT = process.env.GENHUB_CLAUDE_DEPLOYMENT || 'dacd7fd5faf9cdb9';
+const GENHUB_GEMINI_DEPLOYMENT = process.env.GENHUB_GEMINI_DEPLOYMENT || 'da91e1d34210e9fb';
+const GENHUB_GPT_DEPLOYMENT    = process.env.GENHUB_GPT_DEPLOYMENT    || 'd905723f4f0b8b08';
+// Optional small/fast deployment for the tool router (falls back to the Claude deployment).
+const GENHUB_ROUTER_DEPLOYMENT = process.env.GENHUB_ROUTER_DEPLOYMENT || GENHUB_CLAUDE_DEPLOYMENT;
+const GEMINI_MODEL             = process.env.GEMINI_MODEL || 'gemini-2.5-pro';
+const GPT_MODEL                = process.env.GPT_MODEL    || 'gpt-5.2';
 // Azure OpenAI API version for the GPT deployment. Newer models may only stream
 // token-by-token on newer versions — override with GPT_API_VERSION (no code change).
-const GENHUB_GPT_API_VERSION   = process.env.GPT_API_VERSION || '2024-02-15-preview';
+const GENHUB_GPT_API_VERSION   = process.env.GPT_API_VERSION || '2025-04-01-preview';
 
 // ── File upload ───────────────────────────────────────────────────────────────
 // 100 MB covers 10+ lakh-row workbooks. Must match the frontend (src/lib/attachments.ts).
@@ -146,15 +177,15 @@ const ABAP_IGNORE_PHRASES = [
     'remove double space', 'implicit start-of-selection', 'text element',
     'exit is not allowed', 'specify table key', 'functional writing style',
     'indentation', 'does not match pattern', 'main file must have specific contents',
-    'only one statement is allowed', 'hungarian notation', 'is obsolete',
-    'statement does not exist', 'reduce procedural code', 'add order by',
+    'only one statement is allowed', 'hungarian notation',
+    'reduce procedural code', 'add order by',
     'remove space', 'remove whitespace', 'start statement at tab', 'strict sql',
     'unnecessary chaining', 'must be escaped with @', 'empty event',
     'specify table type', 'not found, findtop'
 ];
 
 const GITHUB_BASE         = 'https://raw.githubusercontent.com/SAP/abap-atc-cr-cv-s4hc/main/src';
-const SAP_RELEASE_VERSION = 'PCE2023_0';
+const SAP_RELEASE_VERSION = process.env.SAP_RELEASE_VERSION || 'PCELatest';   // PCELatest | BTPLatest | PCE2025_2 | …
 
 const ABAP_OBJECT_TYPE_PATTERNS = [
     { type: 'TYPE',             regex: /\bTYPE\s+(?:TABLE OF\s+|STANDARD TABLE OF\s+|SORTED TABLE OF\s+|HASHED TABLE OF\s+)?([\\/A-Za-z0-9_]+)/gi },
@@ -192,27 +223,21 @@ const RE_ABAP_VAR_PREFIX = /^(LV_|LS_|LT_|GV_|GS_|GT_|IV_|IS_|IT_|EV_|ES_|ET_|CV
 const RE_ABAP_KEYWORDS   = /^(BEGIN|END|TYPES|DATA|FIELD|LINE|LOOP|SELECT|INSERT|UPDATE|DELETE|WHERE|INTO|FROM|AND|NOT|OR|IF|ELSE|ENDIF|ENDLOOP|EXIT|CONTINUE|RETURN|PERFORM|FORM|ENDFORM|WRITE|MESSAGE|APPEND|CLEAR|MOVE|ADD|SUBTRACT|MULTIPLY|DIVIDE|CONCATENATE|SPLIT|CONDENSE|TRANSLATE|SHIFT|REPLACE|SEARCH|MODIFY|COLLECT|SORT|READ|FIND|DESCRIBE|ASSIGN|CHECK|RAISE|CATCH|TRY|ENDTRY|RESUME|RETRY|CLEANUP|METHODS|INTERFACES|ALIASES|PROTECTED|PRIVATE|PUBLIC|CLASS|ENDCLASS|METHOD|ENDMETHOD|SECTION|IMPLEMENTATION|DEFINITION)$/i;
 const RE_DIGITS_ONLY     = /^\d+$/;
 
+// Objects never reported by the released-API check. Classic tables (MARA, VBAK, EKKO, KNA1 …)
+// are deliberately NOT here: SAP marks them notToBeReleased with I_* successors.
 const SAP_ALWAYS_VALID_OBJECTS = new Set([
-    'BAPI_TRANSACTION_COMMIT','BAPI_TRANSACTION_ROLLBACK',
-    'BAPIRET2','BAPIRET1','BAPIPAREX','BAPIPARAM','BAPILOGDET',
-    'BAPI_RETURN','BAPIMSGKY','BAPIADDR1','BAPIADDR2',
-    'LIKP','LIPS','MARA','MARC','MARD','MCHB','MKPF','MSEG',
-    'VBAK','VBAP','VBEP','VBFA','VBKD','VBPA','VBUK','VBUP',
-    'KNA1','KNB1','LFA1','LFB1','EKKO','EKPO','EKET',
-    'T001','T001W','T006','T006A','TCURR','TCURF',
-    'AUFK','AUFP','CRHD','CRCO',
     'ABAP_BOOL','ABAP_TRUE','ABAP_FALSE','ABAP_ENCODING',
     'SY','SYST','SPACE'
 ]);
 
 module.exports = {
-    GLOBAL_SYSTEM_INSTRUCTION, GENERAL_SYSTEM_INSTRUCTION,
+    GLOBAL_SYSTEM_INSTRUCTION, GENERAL_SYSTEM_INSTRUCTION, ABAP_TARGET,
     MAX_RETRIES, MAX_CHATS_PER_USER, MAX_PROMPTS_PER_SESSION,
     MAX_HISTORY_MESSAGES, CHARS_PER_TOKEN, MAX_INPUT_TOKENS,
     GPT_MAX_INPUT_TOKENS, CLAUDE_MAX_INPUT_TOKENS,
-    MAX_OUTPUT_TOKENS_GPT, MAX_OUTPUT_TOKENS_CLAUDE,
+    MAX_OUTPUT_TOKENS_GPT, MAX_OUTPUT_TOKENS_CLAUDE, MAX_OUTPUT_TOKENS_GEMINI,
     CLAUDE_MODEL_SIMPLE, CLAUDE_MODEL_COMPLEX,
-    GENHUB_CLAUDE_DEPLOYMENT, GENHUB_GEMINI_DEPLOYMENT, GENHUB_GPT_DEPLOYMENT, GENHUB_GPT_API_VERSION,
+    GENHUB_CLAUDE_DEPLOYMENT, GENHUB_GEMINI_DEPLOYMENT, GENHUB_GPT_DEPLOYMENT, GENHUB_GPT_API_VERSION, GENHUB_ROUTER_DEPLOYMENT, GEMINI_MODEL, GPT_MODEL,
     MAX_PROMPT_CHARS, MAX_SPEC_CHARS, CLAUDE_MAX_SPEC_CHARS, MAX_TITLE_CHARS, MAX_SEED_MESSAGES, ALLOWED_MODEL_IDS, ALLOWED_CATEGORIES,
     MAX_FILE_SIZE_BYTES, ALLOWED_MIME_TYPES,
     MIME_PDF, MIME_DOCX, MIME_XLSX, CSV_MIME_TYPES,

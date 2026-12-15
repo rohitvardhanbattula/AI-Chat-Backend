@@ -24,6 +24,28 @@ modules:
       DATASET_TTL_DAYS: 30
       DATASET_AI_MAX_ROWS: 200000
       DATASET_AI_CONCURRENCY: 4
+      # ── ABAP verification (see DEPLOY.md) ──────────────────────────────
+      ABAP_TARGET: cloud                       # cloud | classic
+      SAP_RELEASE_VERSION: PCELatest           # PCELatest | BTPLatest | PCE2025_2 …
+      SAP_CHECK: "on"                          # off = skip compiling on SAP
+      SAP_CHECK_SCRATCH_CLASS: ZCL_AI_SYNTAX_SCRATCH
+      SAP_CHECK_SCRATCH_PROGRAM: ZAI_SYNTAX_SCRATCH
+      MAX_GENERATION_ATTEMPTS: 3               # 1 generation + 2 fix passes
+      # ── Models / budgets (override without code changes) ────────────────
+      GPT_MODEL: gpt-5.2
+      GPT_API_VERSION: 2025-04-01-preview
+      GEMINI_MODEL: gemini-2.5-pro
+      MAX_INPUT_TOKENS: 120000
+      GPT_MAX_INPUT_TOKENS: 100000
+      CLAUDE_MAX_INPUT_TOKENS: 120000
+      # ── GenAI Hub (patch 2, all off by default — see DEPLOY.md) ─────────
+      PROMPT_REGISTRY: "off"                   # on = system prompts from the Prompt Registry
+      PROMPT_REGISTRY_SCENARIO: ai-chat
+      USE_ORCHESTRATION: ""                    # e.g. gpt4o  |  gpt4o,gemini  |  all
+      ORCH_FALLBACK_MODELS: ""                 # e.g. gemini-2.5-pro,anthropic--claude-4.6-sonnet
+      ORCH_MASKING: "off"
+      ORCH_FILTERING: "off"
+      ADMIN_USERS: ""                          # usernames allowed to download the eval dataset
     requires:
       - name: ai-chatbackendtest-db
       - name: ai-chatbackend-uaa

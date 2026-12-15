@@ -12,7 +12,7 @@
  */
 
 const { executeHttpRequest } = require('@sap-cloud-sdk/http-client');
-const { GENHUB_CLAUDE_DEPLOYMENT } = require('./lib/utils/constants');
+const { GENHUB_ROUTER_DEPLOYMENT } = require('./lib/utils/constants');
 
 // ── Config ────────────────────────────────────────────────────────────────────
 const ROUTER_TIMEOUT_MS   = 8_000;   // fast model; anything longer is a hung call
@@ -22,8 +22,10 @@ const ROUTER_CONTEXT_MSGS = 3;       // how many recent USER messages to include
 
 // Tools that are always included regardless of what the router decides.
 // Useful for meta-tools like session/auth probes that the router might miss.
+// Lookup tools are cheap and stop the model from inventing object/field names,
+// so they are always available when the system exposes them.
 const ALWAYS_INCLUDE_TOOLS = [
-  // e.g. 'adt_get_system_info'
+  'searchObject', 'objectStructure', 'ddicElement', 'getObjectSource'
 ];
 
 // ── Logging ───────────────────────────────────────────────────────────────────
@@ -76,7 +78,7 @@ async function callRouterLLM(routerPrompt) {
       { destinationName: 'GENERATIVE_AI_HUB' },
       {
         method:  'POST',
-        url:     `/inference/deployments/${GENHUB_CLAUDE_DEPLOYMENT}/invoke`,
+        url:     `/inference/deployments/${GENHUB_ROUTER_DEPLOYMENT}/invoke`,
         headers: { 'Content-Type': 'application/json', 'AI-Resource-Group': 'default' },
         data: {
           anthropic_version: 'bedrock-2023-05-31',

@@ -10,7 +10,8 @@ const {
 const { AppError, toClientMessage } = require('./lib/utils/errors');
 const { isSessionOwner, SESSION_PUBLIC_COLUMNS } = require('./lib/utils/session-access');
 const { callGemini, callGPT4o, callSAPGenAIHub, callClaude, resolveClaudeModel } = require('./lib/ai/llm-provider');
-const { buildPromptWithContext, GLOBAL_SYSTEM_INSTRUCTION } = require('./lib/utils/helpers');
+const { buildPromptWithContext } = require('./lib/utils/helpers');
+const { getSystemInstruction } = require('./lib/ai/prompt-registry');
 const { verifyAccessToken, purgeExpiredTokens, ConfigError } = require('./lib/auth/jwt');
 const { executeHttpRequest } = require('@sap-cloud-sdk/http-client');
 const { runWithRequestContext } = require('./lib/data/context');
@@ -293,9 +294,9 @@ module.exports = cds.service.impl(async function () {
         incrementPromptCount(req.user?.userId);
 
         const results = await runWithRequestContext({ userId: req.user?.userId, specText: extractedText }, () => Promise.allSettled([
-            callGemini(connectionId, promptWithContext, GLOBAL_SYSTEM_INSTRUCTION),
-            callGPT4o(connectionId, promptWithContext, GLOBAL_SYSTEM_INSTRUCTION),
-            callSAPGenAIHub(connectionId, promptWithContext, GLOBAL_SYSTEM_INSTRUCTION),
+            callGemini(connectionId, promptWithContext, getSystemInstruction(category, 'gemini')),
+            callGPT4o(connectionId, promptWithContext, getSystemInstruction(category, 'gpt4o')),
+            callSAPGenAIHub(connectionId, promptWithContext, getSystemInstruction(category, 'perplexity')),
             callClaude(connectionId, prompt, [], claudeModel, extractedText)
         ]));
 

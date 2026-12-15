@@ -96,7 +96,7 @@ service AIService {
                            extractedText: LargeString)                                              returns LargeString;
 
     // ── Utility actions ───────────────────────────────────────────────────────
-    action submitRating(userId: String, modelId: String, category: String, rating: Integer)         returns String;
+    action submitRating(userId: String, modelId: String, category: String, rating: Integer, messageId: String) returns String;
 
     action validateABAPCode(code: LargeString)                                                      returns array of String;
 
