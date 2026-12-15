@@ -2,7 +2,8 @@
 const { callGemini, callClaude, callGPT4o, callSAPGenAIHub, resolveClaudeModel } = require('../ai/llm-provider');
 const { performValidation } = require('../abap/validation');
 const { checkOnSapSystem } = require('../abap/sap-check');
-const { buildPromptWithContext, buildRetryPrompt, GLOBAL_SYSTEM_INSTRUCTION, GENERAL_SYSTEM_INSTRUCTION } = require('../utils/helpers');
+const { buildPromptWithContext, buildRetryPrompt } = require('../utils/helpers');
+const { getSystemInstruction } = require('../ai/prompt-registry');
 const { MAX_RETRIES, CLAUDE_MODEL_SIMPLE, SAP_RELEASE_VERSION, ABAP_TARGET } = require('../utils/constants');
 const { getStreamSink } = require('../ai/stream');
 
@@ -58,7 +59,7 @@ async function generateWithValidation(sessionId, modelId, prompt, history, categ
     const normalizedModelId = (modelId || '').toLowerCase();
     const isGeneral = (category || '').toString().toLowerCase() === 'general';
     const claudeModel = resolveClaudeModel(category);
-    const nonClaudeSystemInstruction = isGeneral ? GENERAL_SYSTEM_INSTRUCTION : GLOBAL_SYSTEM_INSTRUCTION;
+    const nonClaudeSystemInstruction = getSystemInstruction(category, normalizedModelId);
     let currentPrompt = normalizedModelId === 'claude' ? prompt : buildPromptWithContext(prompt, functionalSpec);
     const internalHistory = [...history];
 

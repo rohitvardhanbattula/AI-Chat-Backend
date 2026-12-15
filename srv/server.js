@@ -226,6 +226,41 @@ cds.on('bootstrap', app => {
         }
     );
 
+    // ── Evaluation / Prompt Optimizer dataset (admins only) ───────────────────
+    // GET /odata/admin/eval-dataset?format=optimizer|jsonl&kind=abap|general|all&split=train|test|all&model=claude&minRating=4
+    // Admins: comma-separated usernames in ADMIN_USERS. PII in prompts/answers is masked.
+    app.get('/odata/admin/eval-dataset',
+        requireAuth,
+        async (req, res) => {
+            const admins = String(process.env.ADMIN_USERS || '').toLowerCase().split(',').map(s => s.trim()).filter(Boolean);
+            if (!admins.includes(String(req.user?.username || '').toLowerCase())) {
+                return res.status(403).json({ error: 'Admins only (set ADMIN_USERS).' });
+            }
+            try {
+                const { loadExamples, toOptimizerFormat, toJsonl } = require('./lib/eval/dataset-export');
+                const q = req.query;
+                const kind = ['abap', 'general', 'all'].includes(q.kind) ? q.kind : 'abap';
+                const split = ['train', 'test', 'all'].includes(q.split) ? q.split : 'all';
+                const format = q.format === 'jsonl' ? 'jsonl' : 'optimizer';
+                const minRating = Math.min(5, Math.max(1, Number(q.minRating) || 4));
+                let examples = await loadExamples({ kind, model: q.model ? String(q.model) : null, minRating });
+                if (split !== 'all') examples = examples.filter(e => e.split === split);
+
+                const body = format === 'jsonl' ? toJsonl(examples) : toOptimizerFormat(examples);
+                const name = `eval-${kind}-${split}.${format === 'jsonl' ? 'jsonl' : 'json'}`;
+                console.log(`[evalDataset] user=${req.user?.username} kind=${kind} split=${split} format=${format} examples=${examples.length}`);
+                res.setHeader('Content-Type', format === 'jsonl' ? 'application/x-ndjson' : 'application/json');
+                res.setHeader('Content-Disposition', `attachment; filename="${name}"`);
+                res.setHeader('X-Example-Count', String(examples.length));
+                res.setHeader('Cache-Control', 'private, no-store');
+                res.end(body);
+            } catch (err) {
+                console.error('[evalDataset] failed:', err?.message);
+                res.status(500).json({ error: 'Export failed.' });
+            }
+        }
+    );
+
     // ── Stream chat (JWT protected) ────────────────────────────────────────────
     app.post('/odata/streamChatMessage',
         requireAuth,

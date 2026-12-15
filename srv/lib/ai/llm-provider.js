@@ -10,7 +10,7 @@ const { RELEASED_API_TOOL, executeReleasedApiLookup } = require('../abap/release
 const { getStreamSink, readAnthropicStream, readOpenAIStream, readAll } = require('./stream');
 const {
     getCachedDestination, trimContext, truncateSpec, splitToolTurns, normaliseClaudeHistory,
-    GLOBAL_SYSTEM_INSTRUCTION, resolveClaudeModel,
+    resolveClaudeModel,
     GENHUB_GEMINI_DEPLOYMENT, GENHUB_CLAUDE_DEPLOYMENT,
     CLAUDE_MAX_INPUT_TOKENS, GPT_MAX_INPUT_TOKENS,
     MAX_OUTPUT_TOKENS_CLAUDE, CLAUDE_MODEL_SIMPLE, GENHUB_GPT_DEPLOYMENT
@@ -318,6 +318,28 @@ async function agenticToolLoop(sessionId, prompt, systemInstruction, history, pr
     }
 }
 
+// ─── GenAI Hub Orchestration (opt-in per model, see orchestration-provider.js) ─
+/**
+ * Run the turn through the Orchestration Service. Returns the answer text, or null if
+ * orchestration is off for this model or failed (then the caller uses its direct path).
+ */
+async function tryOrchestration(modelId, sessionId, prompt, systemInstruction, history, opts = {}) {
+    const orch = require('./orchestration-provider');
+    if (!orch.isEnabled(modelId)) return null;
+    const sink = getStreamSink();
+    const mark = sink ? sink.mark() : 0;
+    try {
+        let providerFn = orch.orchestrationProvider(modelId, opts);
+        if (opts.noTools) { const inner = providerFn; providerFn = (p, s, h) => inner(p, s, h, []); }
+        return await agenticToolLoop(opts.noTools ? null : sessionId, prompt, systemInstruction, history, providerFn);
+    } catch (err) {
+        if (orch.ORCHESTRATION_ONLY) throw err;
+        console.warn(`[orchestration:${modelId}] failed, using direct deployment | session=${sessionId || 'none'} ${describeError(err)}`);
+        sink?.rollbackTo(mark);
+        return null;
+    }
+}
+
 // ─── Gemini ───────────────────────────────────────────────────────────────────
 async function callGeminiViaGenHub(prompt, systemInstruction, history = [], tools = []) {
     const { history: safeHistory, prompt: safePrompt } = trimContext(prompt, history);
@@ -402,6 +424,8 @@ async function callGeminiViaVertexAI(prompt, systemInstruction, history = []) {
 
 async function callGemini(sessionId, prompt, systemInstruction, history = []) {
     const start = Date.now();
+    const viaOrch = await tryOrchestration('gemini', sessionId, prompt, systemInstruction, history);
+    if (viaOrch !== null) return { modelId: 'gemini', content: viaOrch, latency: Date.now() - start, via: 'orchestration' };
     try {
         const content = await agenticToolLoop(sessionId, prompt, systemInstruction, history, callGeminiViaGenHub);
         return { modelId: 'gemini', content, latency: Date.now() - start };
@@ -655,14 +679,18 @@ async function callClaudeViaApiKeyInner(model, functionalSpec, apikey, category)
 
 async function callClaude(sessionId, prompt, history = [], model = CLAUDE_MODEL_SIMPLE, functionalSpec = null, category = null) {
     const start = Date.now();
-    const isGeneral = (category || '').toString().toLowerCase() === 'general';
-    const systemInstruction = isGeneral
-        ? require('../utils/helpers').GENERAL_SYSTEM_INSTRUCTION
-        : GLOBAL_SYSTEM_INSTRUCTION;
+    const systemInstruction = require('./prompt-registry').getSystemInstruction(category, 'claude');
 
     // NOTE: GenHub always calls one fixed deployment (GENHUB_CLAUDE_DEPLOYMENT),
     // so `model` (simple vs complex) has no effect here — it only matters for
     // the direct API-key fallback below, where the model id is sent explicitly.
+    const orchSystem = functionalSpec
+        ? `${systemInstruction}\n\nFunctional Specification Context:\n${truncateSpec(functionalSpec, 2000, CLAUDE_MAX_SPEC_CHARS)}`
+        : systemInstruction;
+    const viaOrch = await tryOrchestration('claude', sessionId, prompt, orchSystem, history,
+        { complex: model === require('../utils/constants').CLAUDE_MODEL_COMPLEX, systemInstruction: orchSystem });
+    if (viaOrch !== null) return { modelId: 'claude', content: viaOrch, latency: Date.now() - start, model: 'orchestration', via: 'orchestration' };
+
     const sink = getStreamSink();
     const mark = sink ? sink.mark() : 0;
     try {
@@ -800,6 +828,8 @@ async function plainGPT(url, body) {
 
 async function callGPT4o(sessionId, prompt, systemInstruction, history = []) {
     const start = Date.now();
+    const viaOrch = await tryOrchestration('gpt4o', sessionId, prompt, systemInstruction, history);
+    if (viaOrch !== null) return { modelId: 'gpt4o', content: viaOrch, latency: Date.now() - start, via: 'orchestration' };
     try {
         const providerFn = callGPT4oInner(systemInstruction);
         const content = await agenticToolLoop(sessionId, prompt, systemInstruction, history, providerFn);
@@ -813,6 +843,9 @@ async function callGPT4o(sessionId, prompt, systemInstruction, history = []) {
 // ─── Perplexity / SAP GenAI Hub (Sonar) ───────────────────────────────────────
 async function callSAPGenAIHub(sessionId, prompt, systemInstruction, history = []) {
     const start = Date.now();
+    // Sonar has no function calling — run it through orchestration without tools.
+    const viaOrch = await tryOrchestration('perplexity', sessionId, prompt, systemInstruction, history, { noTools: true });
+    if (viaOrch !== null) return { modelId: 'perplexity', content: viaOrch, latency: Date.now() - start, via: 'orchestration' };
     try {
         const openai = await cds.connect.to('perplexity');
         const messages = [

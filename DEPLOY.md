@@ -77,3 +77,73 @@ Env-only changes later (no rebuild needed): `cf set-env ai-chatbackend-srv GPT_M
 - **ATC run:** needs saved source, and the MCP server is read-only by design. The cloud-version scratch class covers released-API rules at compile time.
 - **GenAI Hub Orchestration + Prompt Registry + Prompt Optimizer:** prompts are now env-overridable, so a registry/optimizer version can be dropped in. The full move to `@sap-ai-sdk/orchestration` is a separate change.
 - **Usage limits:** `MAX_CHATS_PER_USER` / `MAX_PROMPTS_PER_SESSION` are now env vars (defaults unchanged, 10 / 20).
+
+---
+
+# Patch 2: generative AI hub (Prompt Registry, Orchestration, eval dataset, rating links)
+
+Apply **after** patch 1. Also apply the **frontend** patch (`ai-chat-bot-rating-link.patch`). Without it, new ratings simply aren't linked to answers.
+
+Everything new is **off by default**, so deploying changes nothing until you set the switches below.
+Each feature can be turned on separately with `cf set-env` + `cf restage`.
+
+## What's included
+
+| Feature | Files | Switch |
+|---|---|---|
+| Ratings linked to the rated answer | `db/schema.cds` (`Ratings.messageId`), `AuthService.submitRating`, frontend `RatingPopup`/`ActiveChat`/`api.ts` | always on (new column, HDI deploy adds it) |
+| Eval / Prompt Optimizer dataset export | `srv/lib/eval/dataset-export.js`, route in `server.js` | `ADMIN_USERS` |
+| System prompts from the Prompt Registry | `srv/lib/ai/prompt-registry.js`, `scripts/push-prompts-to-registry.js` | `PROMPT_REGISTRY=on` |
+| Orchestration Service as model provider (fallback models, masking, filtering) | `srv/lib/ai/orchestration-provider.js`, hooks in `llm-provider.js` | `USE_ORCHESTRATION=…` |
+
+Tests: `npm test`. 30 pass, including 4 new ones in `test/genai-hub.test.js`; the orchestration test runs a full tool-calling loop through a fake orchestration client.
+
+## A. Orchestration (start with one model)
+
+Prerequisite: an **orchestration deployment** in AI Core (AI Launchpad → ML Operations → Deployments → scenario `orchestration`) in resource group `default`. The app uses your existing `GENERATIVE_AI_HUB` destination.
+
+```bash
+cf set-env ai-chatbackend-srv USE_ORCHESTRATION gpt4o
+cf set-env ai-chatbackend-srv ORCH_FALLBACK_MODELS gemini-2.5-pro     # optional
+cf restage ai-chatbackend-srv
+```
+
+Check: ask a GPT question in the chat; `cf logs ai-chatbackend-srv --recent` must **not** show `[orchestration:gpt4o] failed, using direct deployment`. If it fails, the request still succeeds on the old direct path; the log line says why.
+
+Then widen the switch: `gpt4o,gemini` → `all`. Model names are set with `ORCH_MODEL_CLAUDE`, `ORCH_MODEL_CLAUDE_COMPLEX`, `ORCH_MODEL_GPT4O`, `ORCH_MODEL_GEMINI` and `ORCH_MODEL_PERPLEXITY` (defaults: anthropic--claude-4.6-sonnet / -opus, gpt-5.2, gemini-2.5-pro, sonar). Use names from your AI Launchpad model library.
+Once all models are stable, set `ORCHESTRATION_ONLY=true` to stop using the direct paths. That also retires the Vertex AI and Claude API-key fallbacks.
+
+**Masking** (`ORCH_MASKING=on`): SAP Data Privacy Integration, pseudonymization of emails, phones, IBAN, card numbers, IDs, addresses and passwords. Names of people are *not* masked by default, because SAP user names in tool calls would break; add `profile-person` to `ORCH_MASKING_ENTITIES` if you need it. Test with an SAP connection after switching it on.
+**Filtering** (`ORCH_FILTERING=on`): Azure Content Safety on input and output.
+
+## B. Prompt Registry
+
+```bash
+# locally, with the AI Core service key (one line of JSON):
+export AICORE_SERVICE_KEY='{"clientid":"…","clientsecret":"…","url":"…","serviceurls":{"AI_API_URL":"…"}}'
+node scripts/push-prompts-to-registry.js --version 1.0.0          # --dry-run to preview
+cf set-env ai-chatbackend-srv PROMPT_REGISTRY on
+cf restage ai-chatbackend-srv
+```
+
+The logs then show `[PromptRegistry] loaded 2 template(s) … abap-system@1.0.0, general-system@1.0.0`.
+To change a prompt, add a new version in AI Launchpad (Generative AI hub → Prompt Management). The app picks up the version head within 5 minutes, with no deploy. Pin a version with `PROMPT_REGISTRY_VERSION=1.0.0`.
+A model-specific template (`abap-system-claude`, `abap-system-gpt4o`, `abap-system-gemini`) overrides the generic one for that model. Optimizer results go there.
+
+## C. Prompt Optimizer workflow
+
+1. Collect data. Every 4–5★ rated answer and every answer that compiled cleanly on SAP counts. Aim for 50+ ABAP examples.
+2. Set `ADMIN_USERS=you@answerthink.com`, restage, and download using your normal login token:
+   ```bash
+   curl -H "Authorization: Bearer <access token>" \
+     "https://<backend-url>/odata/admin/eval-dataset?kind=abap&split=train&format=optimizer" -o abap-train.json
+   curl … "&split=test" -o abap-test.json
+   ```
+   The format is SAP's optimizer format, `[{"fields":{"input":…},"answer":…}]`, with PII masked. `format=jsonl` adds metadata (model, source, split) for your own analysis. The train/test split is fixed per answer.
+3. The base prompt is `genai-optimizations/abap-optimizer-base` (pushed in step B), with system prompt plus user `{{?input}}`.
+4. In AI Launchpad → Prompt Optimization: dataset = `abap-train.json`, base prompt = `abap-optimizer-base`, metric = a custom rubric metric (for example: uses only released APIs, complete objects, no placeholders, matches the reference behaviour). Run once per target model (Claude, GPT, Gemini).
+5. **Don't publish on the optimizer's score alone.** Save the best candidate as `abap-system-<model>` in scenario `ai-chat` with a new version. Compare it on the held-out `abap-test.json` prompts with an SAP system connected, and keep it only if the "✅ compiled" rate goes up. If it doesn't, add a new version holding the previous text.
+
+## Rollback
+
+Unset the switch (`cf unset-env …`) and restage. The `Ratings.messageId` column is additive and harmless.

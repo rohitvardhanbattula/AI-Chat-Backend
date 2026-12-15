@@ -38,6 +38,14 @@ modules:
       MAX_INPUT_TOKENS: 120000
       GPT_MAX_INPUT_TOKENS: 100000
       CLAUDE_MAX_INPUT_TOKENS: 120000
+      # ── GenAI Hub (patch 2, all off by default — see DEPLOY.md) ─────────
+      PROMPT_REGISTRY: "off"                   # on = system prompts from the Prompt Registry
+      PROMPT_REGISTRY_SCENARIO: ai-chat
+      USE_ORCHESTRATION: ""                    # e.g. gpt4o  |  gpt4o,gemini  |  all
+      ORCH_FALLBACK_MODELS: ""                 # e.g. gemini-2.5-pro,anthropic--claude-4.6-sonnet
+      ORCH_MASKING: "off"
+      ORCH_FILTERING: "off"
+      ADMIN_USERS: ""                          # usernames allowed to download the eval dataset
     requires:
       - name: ai-chatbackendtest-db
       - name: ai-chatbackend-uaa

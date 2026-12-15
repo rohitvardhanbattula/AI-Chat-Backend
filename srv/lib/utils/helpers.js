@@ -129,8 +129,7 @@ function buildPromptWithContext(prompt, functionalSpec) {
 }
 
 function buildClaudeSystemBlocks(functionalSpec, category) {
-    const isGeneral = (category || '').toString().toLowerCase() === 'general';
-    const systemText = isGeneral ? GENERAL_SYSTEM_INSTRUCTION : GLOBAL_SYSTEM_INSTRUCTION;
+    const systemText = require('../ai/prompt-registry').getSystemInstruction(category, 'claude');
     const blocks = [{ type: 'text', text: systemText, cache_control: { type: 'ephemeral' } }];
     if (functionalSpec) {
         blocks.push({
