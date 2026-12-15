@@ -150,26 +150,27 @@ function resolveClaudeModel(category) {
 }
 
 // ─── Retry prompt construction ────────────────────────────────────────────────
-function buildRetryPrompt(feedback, invalidObjects, attempt) {
-    const toReplace      = invalidObjects.filter(obj => obj.successor);
-    const classicOrNTBR  = invalidObjects.filter(obj => !obj.successor && (obj.reason === 'classic_api' || obj.reason === 'not_to_be_released'));
+/**
+ * Fix-pass prompt built from REAL check results: SAP compiler messages (when a system is
+ * connected) and the released-API / parser findings.
+ */
+function buildRetryPrompt({ offlineFeedback = '', sapFeedback = '', invalidObjects = [], attempt = 1 }) {
+    const toReplace     = invalidObjects.filter(obj => obj.successor);
+    const noSuccessor   = invalidObjects.filter(obj => !obj.successor);
 
-    const replacementLines = toReplace.map(
-        obj => `- Replace '${obj.name}' with its official SAP Cloud Tier 1 successor: '${obj.successor}'`
-    );
-    const classicLines = classicOrNTBR.map(
-        obj => `- '${obj.name}' is ${obj.reason === 'not_to_be_released' ? 'Not To Be Released' : 'a Classic API (Tier 2 only)'}. Replace with an officially released Tier 1 SAP Cloud object.`
-    );
+    const replacementLines = toReplace.map(obj => `- Replace '${obj.name}' with the released successor '${obj.successor}' (adapt field names to the successor's fields).`);
+    const blockedLines     = noSuccessor.map(obj => `- '${obj.name}' (${obj.reason}) must not be used. Use a released object with the same purpose; if a lookup tool is available, use it.`);
 
     return [
-        `Your previously generated code failed SAP Cloud validation (attempt ${attempt}).`,
-        'CRITICAL: Do NOT delete the business logic or functionality to avoid errors. Replace every invalid object with its proper ABAP Cloud Tier 1 equivalent.',
-        'Return ONLY the corrected ABAP code wrapped in ```abap blocks. Nothing else.',
+        `Your previous answer did not pass verification (fix pass ${attempt}).`,
+        sapFeedback ? 'The code was compiled on the connected SAP system and the compiler reported errors. These messages are authoritative.' : '',
+        'Fix EVERY issue below. Keep all requested functionality — never delete logic to make an error disappear.',
+        'Return the complete corrected answer in the same format as before (short description, every object in full in its own ```abap block, assumptions). Do not mention this verification step.',
         '',
-        '### Errors to Fix',
-        feedback,
-        replacementLines.length ? '\n### Required Replacements (Deprecated → Successor)\n' + replacementLines.join('\n') : '',
-        classicLines.length     ? '\n### Classic API / Not To Be Released — Must Use Tier 1 Alternatives\n' + classicLines.join('\n') : ''
+        sapFeedback ? `### SAP Compiler Errors\n${sapFeedback}` : '',
+        offlineFeedback ? `### Released-API / Parser Findings\n${offlineFeedback}` : '',
+        replacementLines.length ? '\n### Required Replacements\n' + replacementLines.join('\n') : '',
+        blockedLines.length     ? '\n### Objects That Must Be Removed\n' + blockedLines.join('\n') : ''
     ].filter(Boolean).join('\n');
 }
 

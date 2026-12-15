@@ -6,6 +6,7 @@ const { routeRelevantTools } = require('../../tool-router'); // Dynamic Tool Ret
 const { DATASET_TOOLS, isDatasetTool, executeDatasetTool } = require('../data/tools');
 const { getDatasetContext, getRequestContext } = require('../data/context');
 const { WEB_SEARCH_TOOL, executeWebSearch } = require('./web-search');
+const { RELEASED_API_TOOL, executeReleasedApiLookup } = require('../abap/released-api-tool');
 const { getStreamSink, readAnthropicStream, readOpenAIStream, readAll } = require('./stream');
 const {
     getCachedDestination, trimContext, truncateSpec, splitToolTurns, normaliseClaudeHistory,
@@ -15,7 +16,10 @@ const {
     MAX_OUTPUT_TOKENS_CLAUDE, CLAUDE_MODEL_SIMPLE, GENHUB_GPT_DEPLOYMENT
 } = require('../utils/helpers');
 
-const { CHARS_PER_TOKEN, MAX_INPUT_TOKENS, CLAUDE_MAX_SPEC_CHARS, GENHUB_GPT_API_VERSION } = require('../utils/constants');
+const {
+    CHARS_PER_TOKEN, MAX_INPUT_TOKENS, CLAUDE_MAX_SPEC_CHARS, GENHUB_GPT_API_VERSION,
+    GEMINI_MODEL, GPT_MODEL, MAX_OUTPUT_TOKENS_GPT, MAX_OUTPUT_TOKENS_GEMINI
+} = require('../utils/constants');
 
 // Re-export resolveClaudeModel so callers that import it from here continue to work
 module.exports.resolveClaudeModel = resolveClaudeModel;
@@ -203,6 +207,8 @@ async function agenticToolLoop(sessionId, prompt, systemInstruction, history, pr
     if (datasetCtx) {
         tools = [...tools.filter(t => !isDatasetTool(t.name)), ...DATASET_TOOLS];
     }
+    // ── Released-API lookup (grounding, no SAP connection needed) ─────────────
+    tools = [...tools.filter(t => t.name !== RELEASED_API_TOOL.name), RELEASED_API_TOOL];
     // ── Web search (user switched it on for this message) ─────────────────────
     const requestCtx = getRequestContext();
     if (requestCtx?.webSearch) {
@@ -261,7 +267,9 @@ async function agenticToolLoop(sessionId, prompt, systemInstruction, history, pr
                 ? await executeDatasetTool(datasetCtx, call.name, call.arguments)
                 : call.name === WEB_SEARCH_TOOL.name
                     ? await executeWebSearch(call.arguments)
-                    : await mcpBridge.executeTool(sessionId, call.name, call.arguments);
+                    : call.name === RELEASED_API_TOOL.name
+                        ? executeReleasedApiLookup(call.arguments)
+                        : await mcpBridge.executeTool(sessionId, call.name, call.arguments);
 
             if (isToolErrorResult(resultText)) {
                 failureCounts.set(signature, priorFailures + 1);
@@ -339,22 +347,24 @@ async function callGeminiViaGenHub(prompt, systemInstruction, history = [], tool
         { destinationName: 'GENERATIVE_AI_HUB' },
         {
             method: 'POST',
-            url: `/inference/deployments/${GENHUB_GEMINI_DEPLOYMENT}/models/gemini-2.5-pro:generateContent`,
+            url: `/inference/deployments/${GENHUB_GEMINI_DEPLOYMENT}/models/${GEMINI_MODEL}:generateContent`,
             headers: { 'Content-Type': 'application/json', 'AI-Resource-Group': 'default' },
             data: {
                 system_instruction: { parts: [{ text: systemInstruction }] },
                 contents,
                 tools: tools.length > 0 ? [{ functionDeclarations: tools }] : undefined,
-                generationConfig: { maxOutputTokens: 8000, temperature: 0.5 }
+                generationConfig: { maxOutputTokens: MAX_OUTPUT_TOKENS_GEMINI, temperature: 0.3 }
             }
         },
         { fetchCsrfToken: false }
     );
 
     const parts = response.data?.candidates?.[0]?.content?.parts || [];
-    const text = parts.find(p => p.text)?.text || '';
-    const functionCalls = parts.filter(p => p.functionCall).map(p => ({
-        id: p.functionCall.name, name: p.functionCall.name, arguments: p.functionCall.args
+    // Thinking models can return several text parts; keep all non-thought text.
+    const text = parts.filter(p => p.text && !p.thought).map(p => p.text).join('');
+    // Unique ids: two calls to the same tool in one turn must not collide.
+    const functionCalls = parts.filter(p => p.functionCall).map((p, i) => ({
+        id: `${p.functionCall.name}_${i}`, name: p.functionCall.name, arguments: p.functionCall.args || {}
     }));
 
     getStreamSink()?.delta(text);
@@ -737,7 +747,11 @@ function callGPT4oInner(systemInstruction) {
         const { history: safeHistory, prompt: safePrompt } = trimContext(prompt, history, GPT_MAX_INPUT_TOKENS);
         const messages = buildGPTMessages(systemInstruction, safeHistory, safePrompt);
 
-        const body = { model: 'gpt-5.2', temperature: 0.5, messages };
+        // GPT-5 / o-series reasoning models reject custom temperature and use max_completion_tokens.
+        const isReasoningModel = /^(gpt-5|o\d)/i.test(GPT_MODEL);
+        const body = isReasoningModel
+            ? { model: GPT_MODEL, messages, max_completion_tokens: MAX_OUTPUT_TOKENS_GPT }
+            : { model: GPT_MODEL, temperature: 0.3, messages, max_tokens: MAX_OUTPUT_TOKENS_GPT };
         if (tools.length > 0) {
             body.tools = mcpToolsToGPTFormat(tools);
             body.tool_choice = 'auto';

@@ -22,6 +22,12 @@ const SUMMARY_SYSTEM =
     'and the user\'s preferences. Drop greetings and repetition. Do not include full code — name what was written and its purpose. ' +
     `Plain text, at most ${MEMORY.SUMMARY_MAX_WORDS} words.`;
 
+/** The verification footer is for the user; the model doesn't need it in its history. */
+const RE_VERIFICATION_FOOTER = /\n---\n\*\*Verification\*\*[\s\S]*$/;
+function stripVerificationFooter(role, content) {
+    return role === 'assistant' && typeof content === 'string' ? content.replace(RE_VERIFICATION_FOOTER, '') : content;
+}
+
 /**
  * History to send to the model: [summary pair] + messages not covered by the summary.
  * @param {{ memorySummary?: string, summarizedCount?: number }} session
@@ -29,7 +35,7 @@ const SUMMARY_SYSTEM =
  */
 function buildHistory(session, messages) {
     const covered = Math.min(session?.summarizedCount || 0, messages.length);
-    const tail = messages.slice(covered).map(m => ({ role: m.role, content: m.content }));
+    const tail = messages.slice(covered).map(m => ({ role: m.role, content: stripVerificationFooter(m.role, m.content) }));
     if (!session?.memorySummary || covered === 0) return tail;
     return [
         { role: 'user', content: `[Summary of our earlier conversation, for context]\n${session.memorySummary}` },
