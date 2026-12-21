@@ -7,6 +7,7 @@ const { DATASET_TOOLS, isDatasetTool, executeDatasetTool } = require('../data/to
 const { getDatasetContext, getRequestContext } = require('../data/context');
 const { WEB_SEARCH_TOOL, executeWebSearch } = require('./web-search');
 const { RELEASED_API_TOOL, executeReleasedApiLookup } = require('../abap/released-api-tool');
+const { describeTool, describeOutcome } = require('./step-labels');
 const { getStreamSink, readAnthropicStream, readOpenAIStream, readAll } = require('./stream');
 const {
     getCachedDestination, trimContext, truncateSpec, splitToolTurns, normaliseClaudeHistory,
@@ -263,6 +264,8 @@ async function agenticToolLoop(sessionId, prompt, systemInstruction, history, pr
             }
 
             totalToolCalls++;
+            const stepId = `tool-${toolLoopCount}-${totalToolCalls}`;
+            sink?.step(stepId, describeTool(call.name, call.arguments), 'running');
             const resultText = isDatasetTool(call.name)
                 ? await executeDatasetTool(datasetCtx, call.name, call.arguments)
                 : call.name === WEB_SEARCH_TOOL.name
@@ -278,6 +281,7 @@ async function agenticToolLoop(sessionId, prompt, systemInstruction, history, pr
             }
 
             const isSuccess = !isToolErrorResult(resultText);
+            sink?.step(stepId, describeTool(call.name, call.arguments), isSuccess ? 'done' : 'error', isSuccess ? undefined : describeOutcome(resultText));
             // Always keep the best result for this tool — success beats failure
             const existing = allToolResults.get(call.name);
             if (!existing || (!existing.success && isSuccess)) {

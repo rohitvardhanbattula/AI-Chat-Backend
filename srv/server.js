@@ -130,7 +130,8 @@ async function runStream(req, res, tag, { requireSession }, work) {
         const srv = await cds.connect.to('AIService');
         await work(srv, params,
             chunk => { if (chunk) sendSSE(res, { status: 'chunk', content: chunk }); },
-            () => sendSSE(res, { status: 'reset' }));
+            () => sendSSE(res, { status: 'reset' }),
+            step => sendSSE(res, { status: 'step', step }));
         sendSSE(res, { status: 'done' });
         console.log(`[${tag}] done | user=${req.user?.userId} ms=${Date.now() - startedAt} clientGone=${clientGone}`);
     } catch (err) {
@@ -266,9 +267,9 @@ cds.on('bootstrap', app => {
         requireAuth,
         streamLimiter,
         (req, res) => runStream(req, res, 'streamChatMessage', { requireSession: true },
-            (srv, p, onChunk, onReset) => srv.generateStream(
+            (srv, p, onChunk, onReset, onStep) => srv.generateStream(
                 p.sessionId, p.modelId, p.prompt, p.category, p.extractedText, onChunk, req.user?.userId,
-                { onReset, regenerate: p.regenerate, editMessageId: p.editMessageId, webSearch: p.webSearch }
+                { onReset, onStep, regenerate: p.regenerate, editMessageId: p.editMessageId, webSearch: p.webSearch }
             ))
     );
 
@@ -277,9 +278,9 @@ cds.on('bootstrap', app => {
         requireAuth,
         streamLimiter,
         (req, res) => runStream(req, res, 'streamComparison', { requireSession: false },
-            (srv, p, onChunk, onReset) => srv.generateStreamNoSession(
+            (srv, p, onChunk, onReset, onStep) => srv.generateStreamNoSession(
                 p.modelId, p.prompt, p.category, p.extractedText, onChunk, req.user?.userId, p.connectionId,
-                { onReset, webSearch: p.webSearch }
+                { onReset, onStep, webSearch: p.webSearch }
             ))
     );
 

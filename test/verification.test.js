@@ -152,3 +152,18 @@ test('released_api_lookup: state + successors and keyword search', () => {
     assert.equal(r.objects[2].state, 'NOT_IN_LIST');
     assert.deepStrictEqual(r.search.results.map(x => x.object), ['I_SALESORDER', 'I_SALESDOCUMENT']);
 });
+
+test('progress steps: check → fix → re-check are reported, tool labels are readable', async () => {
+    const { StreamSink, runWithStream } = require(srv('lib/ai/stream.js'));
+    const { describeTool } = require(srv('lib/ai/step-labels.js'));
+    const steps = [];
+    const sink = new StreamSink(() => {}, () => {}, s => steps.push(s));
+    modelAnswers = [BAD, GOOD];
+    await runWithStream(sink, () => generateWithValidation('sess-1', 'claude', 'read products', [], 'abap-simple', null));
+    const trail = steps.map(s => `${s.id}:${s.state}`);
+    assert.deepStrictEqual(trail, ['verify-1:running', 'verify-1:error', 'fix-1:done', 'verify-2:running', 'verify-2:done']);
+    assert.match(steps[1].detail, /not released: .*MARA/);
+    assert.match(steps[2].label, /^Fixing \d+ issues?$/);
+    assert.equal(describeTool('getObjectSource', { objectSourceUrl: '/sap/bc/adt/oo/classes/zcl_sales/source/main' }), 'Reading ZCL_SALES from the SAP system');
+    assert.equal(describeTool('released_api_lookup', { objects: ['mara'] }), 'Checking release status of MARA');
+});

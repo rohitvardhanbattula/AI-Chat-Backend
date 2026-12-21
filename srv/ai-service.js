@@ -352,7 +352,7 @@ module.exports = cds.service.impl(async function () {
     this.generateStreamNoSession = async function (modelId, prompt, category, extractedText, onChunk, userId, connectionId, opts = {}) {
         const safePrompt = sanitise(prompt, MAX_PROMPT_CHARS);
         const safeSpec = sanitise(extractedText, MAX_SPEC_CHARS) || null;
-        const sink = new StreamSink(onChunk, opts.onReset || (() => {}));
+        const sink = new StreamSink(onChunk, opts.onReset || (() => {}), opts.onStep);
         incrementPromptCount(userId); // fire-and-forget
         try {
             // [[dataset:…]] / [[image:…]] markers in the attachment text unlock the dataset tools / vision input.
@@ -444,7 +444,7 @@ module.exports = cds.service.impl(async function () {
         // excludes the current prompt. Older messages arrive as a running summary.
         const dbHistory = Memory.buildHistory(session, messagesData);
         const latencyStart = Date.now();
-        const sink = new StreamSink(onChunk, opts.onReset || (() => {}));
+        const sink = new StreamSink(onChunk, opts.onReset || (() => {}), opts.onStep);
 
         try {
             // Datasets come from this request's attachment or the session's stored spec;

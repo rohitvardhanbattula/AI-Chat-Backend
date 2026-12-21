@@ -44,6 +44,18 @@ function buildVerificationFooter(offline, sap, { exhausted }) {
     return lines.join('\n');
 }
 
+/** One line for the progress trail: what the checks found. */
+function describeChecks({ offline, sap }) {
+    const parts = [];
+    if (offline.repoErrors.length) parts.push(`not released: ${offline.repoErrors.map(e => e.obj).slice(0, 4).join(', ')}`);
+    else parts.push('released APIs only');
+    if (offline.syntaxErrors.length) parts.push(`${offline.syntaxErrors.length} parser error(s)`);
+    if (sap.status === 'passed') parts.push('compiles on SAP');
+    else if (sap.status === 'failed') parts.push('SAP compiler errors');
+    else if (sap.status === 'unavailable') parts.push('SAP compile check unavailable');
+    return parts.join('; ');
+}
+
 async function runChecks(sessionId, text) {
     const [offline, sap] = await Promise.all([
         performValidation(text),
@@ -86,7 +98,13 @@ async function generateWithValidation(sessionId, modelId, prompt, history, categ
     for (let attempt = 0; attempt < MAX_RETRIES; attempt++) {
         if (attempt > 0) getStreamSink()?.reset();   // a fix pass replaces the previous attempt on screen
         const generatedText = await callModel(currentPrompt, internalHistory, attempt > 0);
+        const sink = getStreamSink();
+        const verifyId = `verify-${attempt + 1}`;
+        const hasCode = /```abap/i.test(generatedText);
+        if (hasCode) sink?.step(verifyId, attempt === 0 ? 'Checking the code' : `Checking the fix (pass ${attempt + 1})`, 'running');
         const checks = await runChecks(sessionId, generatedText);
+        if (hasCode) sink?.step(verifyId, attempt === 0 ? 'Checking the code' : `Checking the fix (pass ${attempt + 1})`,
+            checks.clean ? 'done' : 'error', describeChecks(checks));
         last = { text: generatedText, ...checks };
 
         // A prose answer (explanation, design question) has nothing to compile.
@@ -103,6 +121,9 @@ async function generateWithValidation(sessionId, modelId, prompt, history, categ
 
         if (checks.clean) return generatedText + buildVerificationFooter(checks.offline, checks.sap, { exhausted: false });
         if (attempt === MAX_RETRIES - 1) break;
+        const issueCount = checks.offline.repoErrors.length + checks.offline.syntaxErrors.length +
+            (checks.sap.status === 'failed' ? checks.sap.objects.reduce((n, o) => n + (o.errors?.length || 0), 0) : 0);
+        sink?.step(`fix-${attempt + 1}`, `Fixing ${issueCount} issue${issueCount === 1 ? '' : 's'}`, 'done');
 
         internalHistory.push({ role: 'user', content: currentPrompt });
         internalHistory.push({ role: 'assistant', content: generatedText });
