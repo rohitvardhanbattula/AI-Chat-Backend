@@ -227,6 +227,36 @@ cds.on('bootstrap', app => {
         }
     );
 
+    // ── SAP features for the UI (read-only, owner of the connection only) ─────
+    // GET /odata/sap/objects?connection=<id>&q=ZCL_SA   → @-mention autocomplete
+    // GET /odata/sap/dumps?connection=<id>              → recent short dumps
+    const sapGuard = (req, res) => {
+        const id = String(req.query.connection || '');
+        if (!isUuid(id)) { res.status(400).json({ error: 'connection must be the chat or connection id.' }); return null; }
+        const bridge = require('./lib/abap/adt-mcp-bridge');
+        if (!bridge.isOwner(id, req.user?.userId)) { res.status(404).json({ error: 'No SAP connection for this chat. Connect SAP first.' }); return null; }
+        return id;
+    };
+    app.get('/odata/sap/objects', requireAuth, async (req, res) => {
+        const id = sapGuard(req, res); if (!id) return;
+        try {
+            const q = String(req.query.q || '').slice(0, 40);
+            res.json({ value: await require('./lib/abap/sap-features').searchObjects(id, q, 12) });
+        } catch (err) {
+            console.warn('[sapObjects] failed:', err?.message);
+            res.status(502).json({ error: 'The SAP system did not answer the search. Try again.' });
+        }
+    });
+    app.get('/odata/sap/dumps', requireAuth, async (req, res) => {
+        const id = sapGuard(req, res); if (!id) return;
+        try {
+            res.json({ value: await require('./lib/abap/sap-features').listDumps(id, 20) });
+        } catch (err) {
+            console.warn('[sapDumps] failed:', err?.message);
+            res.status(502).json({ error: 'Could not read short dumps from the SAP system.' });
+        }
+    });
+
     // ── Evaluation / Prompt Optimizer dataset (admins only) ───────────────────
     // GET /odata/admin/eval-dataset?format=optimizer|jsonl&kind=abap|general|all&split=train|test|all&model=claude&minRating=4
     // Admins: comma-separated usernames in ADMIN_USERS. PII in prompts/answers is masked.

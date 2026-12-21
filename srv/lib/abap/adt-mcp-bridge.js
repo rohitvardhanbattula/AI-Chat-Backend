@@ -360,6 +360,19 @@ class AdtMcpBridgeManager {
         return true;
     }
 
+    // ── Ownership ──────────────────────────────────────────────────────────
+    /** Record which app user opened a connection (the bridge session moves with remap). */
+    setOwner(sessionId, userId) {
+        const s = this.sessions.get(sessionId);
+        if (s) s.ownerUserId = userId ? String(userId) : null;
+    }
+
+    /** True if `userId` opened this connection. Unknown owner → false. */
+    isOwner(sessionId, userId) {
+        const s = this.sessions.get(sessionId);
+        return !!s && !!s.ownerUserId && s.ownerUserId === String(userId);
+    }
+
     // ── Health check ───────────────────────────────────────────────────────
     /**
      * Ping the SAP connection. Returns { connected, message }.
