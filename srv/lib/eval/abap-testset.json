@@ -1,0 +1,14 @@
+[
+  { "id": "materials-mara", "category": "abap-simple", "prompt": "Write a class that lists 10 materials with their material type from MARA." },
+  { "id": "sales-orders-vbak", "category": "abap-simple", "prompt": "Write a class that reads the 20 most recent sales orders from VBAK with their sold-to party and net value." },
+  { "id": "customer-kna1", "category": "abap-simple", "prompt": "Read customers from KNA1 for country DE and print name and city." },
+  { "id": "po-items-ekpo", "category": "abap-simple", "prompt": "Show the open purchase order items from EKKO/EKPO for one supplier, with quantity and net price." },
+  { "id": "journal-bkpf", "category": "abap-simple", "prompt": "List the journal entries of the last 7 days from BKPF/BSEG for company code 1010 with amounts." },
+  { "id": "timestamp-util", "category": "abap-simple", "prompt": "Write a utility class that converts a UTC timestamp to the user's time zone and formats it as text." },
+  { "id": "aggregate-sales", "category": "abap-simple", "prompt": "Calculate total net value per customer for sales orders created this year and return the top 5." },
+  { "id": "bapi-commit", "category": "abap-simple", "prompt": "Create a sales order with BAPI_SALESORDER_CREATEFROMDAT2 and commit it." },
+  { "id": "rap-travel", "category": "abap-complex", "prompt": "Generate a managed RAP business object for travel requests with an approve action and a validation that the end date is after the begin date." },
+  { "id": "rap-bookings", "category": "abap-complex", "prompt": "Create a RAP BO for bookings as a child of travels, with a determination that sets the booking status to New on create." },
+  { "id": "unit-test", "category": "abap-simple", "prompt": "Write a class with a method that returns the 3 most expensive products by standard price, and ABAP Unit tests for it using a CDS test double." },
+  { "id": "email-send", "category": "abap-simple", "prompt": "Send an e-mail with a short text body to a list of recipients from ABAP." }
+]

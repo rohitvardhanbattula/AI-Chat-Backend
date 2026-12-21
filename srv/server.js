@@ -108,6 +108,13 @@ async function runStream(req, res, tag, { requireSession }, work) {
         return res.status(err.statusCode || 400).json({ error: toClientMessage(err) });
     }
 
+    // Optional daily quota (DAILY_TOKEN_QUOTA); off by default.
+    try {
+        await require('./lib/usage/usage').checkQuota(req.user?.userId);
+    } catch (err) {
+        return res.status(err.statusCode || 429).json({ error: toClientMessage(err) });
+    }
+
     initSSE(req, res);
     sendSSE(res, { status: 'thinking' });
 
@@ -226,6 +233,11 @@ cds.on('bootstrap', app => {
             }
         }
     );
+
+    // ── Admin dashboard API (XSUAA role collection, via approuter /admin-api/*) ─
+    require('./lib/handlers/admin-routes').register(app, {
+        generate: (...a) => require('./lib/handlers/GenerationHandler').generateWithValidation(...a),
+    });
 
     // ── Workbench: arena votes, leaderboard, snippets, spec-to-code plan ──────
     require('./lib/handlers/workbench-routes').register(app, {

@@ -6,6 +6,7 @@ const { buildPromptWithContext, buildRetryPrompt } = require('../utils/helpers')
 const { getSystemInstruction } = require('../ai/prompt-registry');
 const { MAX_RETRIES, CLAUDE_MODEL_SIMPLE, SAP_RELEASE_VERSION, ABAP_TARGET } = require('../utils/constants');
 const { getStreamSink } = require('../ai/stream');
+const { recordUsage, getUsageMeta } = require('../usage/usage');
 
 /**
  * ABAP generation loop:
@@ -67,7 +68,7 @@ async function runChecks(sessionId, text) {
     return { offline, sap, clean: !offline.isInvalid && sap.status !== 'failed' };
 }
 
-async function generateWithValidation(sessionId, modelId, prompt, history, category, functionalSpec) {
+async function generateInner(sessionId, modelId, prompt, history, category, functionalSpec, usage) {
     const normalizedModelId = (modelId || '').toLowerCase();
     const isGeneral = (category || '').toString().toLowerCase() === 'general';
     const claudeModel = resolveClaudeModel(category);
@@ -76,6 +77,13 @@ async function generateWithValidation(sessionId, modelId, prompt, history, categ
     const internalHistory = [...history];
 
     const callModel = async (p, h, useCheaperModel) => {
+        usage.attempts++;
+        usage.inputChars += (p?.length || 0) + JSON.stringify(h || []).length + (functionalSpec?.length || 0) + 4_000;
+        const out = await callModelRaw(p, h, useCheaperModel);
+        usage.outputChars += out?.length || 0;
+        return out;
+    };
+    const callModelRaw = async (p, h, useCheaperModel) => {
         switch (normalizedModelId) {
             case 'gemini':
                 return (await callGemini(sessionId, p, nonClaudeSystemInstruction, h)).content;
@@ -92,7 +100,7 @@ async function generateWithValidation(sessionId, modelId, prompt, history, categ
     };
 
     // 'general' is a conversational / tool-use flow — no ABAP verification loop.
-    if (isGeneral) return callModel(currentPrompt, internalHistory, false);
+    if (isGeneral) { usage.outcome = 'general'; return callModel(currentPrompt, internalHistory, false); }
 
     let last = null;
     for (let attempt = 0; attempt < MAX_RETRIES; attempt++) {
@@ -110,8 +118,10 @@ async function generateWithValidation(sessionId, modelId, prompt, history, categ
         // A prose answer (explanation, design question) has nothing to compile.
         if (!checks.offline.hasAbap) {
             logAttempt(sessionId, normalizedModelId, attempt, 'no-abap');
+            usage.outcome = 'no-abap';
             return generatedText;
         }
+        usage.sapStatus = checks.sap.status;
 
         logAttempt(sessionId, normalizedModelId, attempt, checks.clean ? 'clean' : 'issues', {
             unreleased: checks.offline.repoErrors.length,
@@ -119,7 +129,10 @@ async function generateWithValidation(sessionId, modelId, prompt, history, categ
             sap: checks.sap.status
         });
 
-        if (checks.clean) return generatedText + buildVerificationFooter(checks.offline, checks.sap, { exhausted: false });
+        if (checks.clean) {
+            usage.outcome = attempt === 0 ? 'clean' : 'fixed';
+            return generatedText + buildVerificationFooter(checks.offline, checks.sap, { exhausted: false });
+        }
         if (attempt === MAX_RETRIES - 1) break;
         const issueCount = checks.offline.repoErrors.length + checks.offline.syntaxErrors.length +
             (checks.sap.status === 'failed' ? checks.sap.objects.reduce((n, o) => n + (o.errors?.length || 0), 0) : 0);
@@ -135,7 +148,27 @@ async function generateWithValidation(sessionId, modelId, prompt, history, categ
         });
     }
 
+    usage.outcome = 'issues';
     return last.text + buildVerificationFooter(last.offline, last.sap, { exhausted: true });
+}
+
+/** Generate with verification and record one usage row (estimated tokens, attempts, outcome). */
+async function generateWithValidation(sessionId, modelId, prompt, history, category, functionalSpec) {
+    const usage = { attempts: 0, inputChars: 0, outputChars: 0, outcome: null, sapStatus: null };
+    const started = Date.now();
+    try {
+        return await generateInner(sessionId, modelId, prompt, history, category, functionalSpec, usage);
+    } catch (err) {
+        usage.outcome = 'error';
+        throw err;
+    } finally {
+        try { getUsageMeta()?.onResult?.({ outcome: usage.outcome, attempts: Math.max(1, usage.attempts) }); } catch { /* observer only */ }
+        recordUsage({
+            modelId: String(modelId || '').toLowerCase(), category, latencyMs: Date.now() - started,
+            attempts: Math.max(1, usage.attempts), inputChars: usage.inputChars, outputChars: usage.outputChars,
+            outcome: usage.outcome, sapStatus: usage.sapStatus,
+        });
+    }
 }
 
 module.exports = { generateWithValidation, buildVerificationFooter, runChecks };

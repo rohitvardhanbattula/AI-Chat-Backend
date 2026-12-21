@@ -120,3 +120,30 @@ entity Snippets : cuid, managed {
     note       : String(1000);
     shared     : Boolean default false;    // visible to every user of the app
 }
+
+// One row per generated answer: what it cost (estimated tokens) and how verification went.
+entity UsageEvents : cuid, managed {
+    userId       : String(255);
+    modelId      : String(50);
+    category     : String(100);
+    route        : String(20);    // stream-chat | stream-compare | eval
+    inputTokens  : Integer;       // estimated from characters
+    outputTokens : Integer;       // estimated from characters
+    latencyMs    : Integer;
+    attempts     : Integer;
+    outcome      : String(20);    // clean | fixed | issues | no-abap | general | error
+    sapStatus    : String(20);    // passed | failed | unavailable | skipped
+}
+
+// Results of running the fixed ABAP test set against a model.
+entity EvalRuns : cuid, managed {
+    runId      : UUID;            // all models of one run share it
+    modelId    : String(50);
+    total      : Integer;
+    clean      : Integer;         // passed every check on the first attempt
+    fixed      : Integer;         // passed after a fix pass
+    issues     : Integer;         // issues remained
+    errors     : Integer;         // the model call failed
+    avgLatency : Integer;
+    details    : LargeString;     // JSON per prompt
+}

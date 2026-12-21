@@ -5,13 +5,16 @@
  "scopes": [
   {
    "name": "$XSAPPNAME.Admin",
-   "description": "Admin"
+   "description": "Admin dashboard of the AI chat",
+   "granted-apps": [
+    "$XSAPPNAME(application,ai-chatbot-ui)"
+   ]
   }
  ],
  "role-templates": [
   {
    "name": "Admin",
-   "description": "generated",
+   "description": "Admin dashboard of the AI chat",
    "scope-references": [
     "$XSAPPNAME.Admin"
    ],
@@ -28,5 +31,14 @@
    "https://at-development-hgv7q18y.us10cf.applicationstudio.cloud.sap/index.html/",
    "https://**cfapps.us10.hana.ondemand.com/**"
   ]
- }
+ },
+ "role-collections": [
+  {
+   "name": "AI Chat Admin",
+   "description": "Opens the admin dashboard of the AI chat",
+   "role-template-references": [
+    "$XSAPPNAME.Admin"
+   ]
+  }
+ ]
 }
