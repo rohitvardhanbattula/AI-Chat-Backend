@@ -71,6 +71,18 @@ setInterval(() => {
 
 // ── Service implementation ────────────────────────────────────────────────────
 module.exports = cds.service.impl(async function () {
+    // ── Security: no direct entity access ─────────────────────────────────
+    // The entities are defined only as return types of the actions below. The
+    // approuter forwards /odata/* without authentication and CAP auth is "mocked",
+    // so without this every chat, user and rating could be read, created, changed
+    // or deleted anonymously through the generic OData handlers. All access goes
+    // through the JWT-checked actions instead.
+    const LOCKED_ENTITIES = ['ChatSessions', 'ChatMessages', 'Users', 'Ratings', 'Destinations'];
+    this.before(['READ', 'CREATE', 'UPDATE', 'UPSERT', 'DELETE'], LOCKED_ENTITIES, req => {
+        console.warn(`[Security] blocked direct ${req.event} on ${req.target?.name || req.entity}`);
+        return req.reject(403, 'Not available.');
+    });
+
 
 
 
