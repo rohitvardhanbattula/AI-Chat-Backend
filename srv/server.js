@@ -154,6 +154,9 @@ async function runStream(req, res, tag, { requireSession }, work) {
 cds.on('bootstrap', app => {
     app.set('trust proxy', 1);
 
+    // The UI only calls actions; OData $batch would bundle entity requests and is not used.
+    app.all(/^\/odata\/v4\/ai\/\$batch/, (_req, res) => res.status(403).json({ error: 'Not available.' }));
+
     // CORS: the UI is served through the approuter (same origin), so cross-origin
     // access is normally not needed. Set CORS_ORIGINS="https://a.example,https://b.example"
     // to lock this down; without it the previous open behaviour is kept.
