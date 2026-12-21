@@ -227,6 +227,13 @@ cds.on('bootstrap', app => {
         }
     );
 
+    // ── Workbench: arena votes, leaderboard, snippets, spec-to-code plan ──────
+    require('./lib/handlers/workbench-routes').register(app, {
+        requireAuth,
+        limiter: makeRateLimiter(10),
+        completeText: (...a) => require('./lib/ai/simple-llm').completeText(...a),
+    });
+
     // ── SAP features for the UI (read-only, owner of the connection only) ─────
     // GET /odata/sap/objects?connection=<id>&q=ZCL_SA   → @-mention autocomplete
     // GET /odata/sap/dumps?connection=<id>              → recent short dumps

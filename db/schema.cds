@@ -98,3 +98,25 @@ entity ChatImages : cuid, managed {
     content   : LargeBinary;
     expiresAt : Timestamp;
 }
+
+// Which answer a user kept on the comparison screen (model arena / leaderboard).
+entity Preferences : cuid, managed {
+    userId      : String(255);
+    category    : String(100);
+    winnerModel : String(50);
+    loserModel  : String(50);
+    blind       : Boolean default false;   // model names were hidden when the user chose
+    promptChars : Integer;
+}
+
+// Team snippet library: verified code users saved for reuse.
+entity Snippets : cuid, managed {
+    userId     : String(255);
+    ownerName  : String(255);
+    title      : String(200);
+    objectName : String(60);
+    objectType : String(10);
+    source     : LargeString;
+    note       : String(1000);
+    shared     : Boolean default false;    // visible to every user of the app
+}
