@@ -147,3 +147,53 @@ A model-specific template (`abap-system-claude`, `abap-system-gpt4o`, `abap-syst
 ## Rollback
 
 Unset the switch (`cf unset-env …`) and restage. The `Ratings.messageId` column is additive and harmless.
+
+---
+
+# Workbench release (UI + SAP features + admin dashboard)
+
+Pull requests: backend `feat/workbench-ui`, frontend `feat/workbench-ui`. **Merge and deploy the security fix (`fix/lock-down-odata-entities`) first.**
+
+## What's new
+
+- New look (navy and amber, IBM Plex), new start screen, chat title in the top bar. The comparison screen flow is unchanged.
+- Live progress trail while answers are produced; verification shown as chips.
+- Code panel beside the chat: tabs per object, compare with the previous answer, copy and download, source zip and abapGit zip, save to snippet library.
+- Slash commands (`/explain /review /test /optimize /document /migrate /rap /impact /dump`), quick follow-ups under ABAP answers, and the Ctrl+K palette.
+- SAP connected: `@ZCL_X` autocomplete; the object's current source is read and given to the model. "Short dumps" picker (ST22). Impact analysis via where-used.
+- Comparison: optional blind mode, and every kept answer counts for the model leaderboard.
+- Snippet library (private or shared with the team), and a spec-to-code wizard.
+- Admin dashboard at `/admin` (role collection), with usage per day, model quality, the test set, top users and recent problems.
+- New tables: `Preferences`, `Snippets`, `UsageEvents`, `EvalRuns`. The HDI deployer creates them.
+
+## Deploy order
+
+1. **Backend** first (`mbt build`, then `cf deploy`). It creates the "AI Chat Admin" role collection and grants the Admin scope to the UI app.
+2. **Frontend** second. Its XSUAA config references the backend's Admin scope, and that only works once the backend's XSUAA is updated.
+
+## One-time setup for the admin dashboard (BTP Cockpit, about 10 minutes)
+
+1. **Destination for the admin API.** Subaccount → Connectivity → Destinations, then copy `AiChatDestination` (the one the UI already uses for the backend):
+   - Name: `AiChatAdmin`
+   - Additional property: `forwardAuthToken` = `true`
+
+   Everything else stays the same as `AiChatDestination`. The approuter then forwards the admin's login token to the backend.
+2. **Role collection.** Subaccount → Security → Role Collections → **AI Chat Admin** (created by the deploy) → Edit → Users: add the admins by e-mail (identity provider: your default IdP).
+   If it isn't there, create it and add role **Admin** from application **ai-chatbackend**.
+3. **Open** `https://<your UI url>/admin`. You sign in with your BTP / company login, which is separate from the app's own login.
+   - Without the role collection you'll see "Your user does not have the AI Chat Admin role collection".
+   - After the first successful visit, "Admin dashboard" appears in the avatar menu.
+
+Normal users are not affected. The chat keeps its own login.
+
+## Optional settings (`mta.yaml`, or `cf set-env` + restage; remember that deploy resets them to the `mta.yaml` values)
+
+| Setting | Default | What it does |
+|---|---|---|
+| `DAILY_TOKEN_QUOTA` | `0` (off) | Estimated tokens per user per day. Above it, users get "You've used today's AI quota". |
+| `PRICE_PER_1M_TOKENS` | empty | JSON price per million tokens per model, for cost estimates on the dashboard. |
+| `EVAL_DAILY_AT` | empty | UTC time for a daily test-set run, e.g. `02:30`. Empty means only the "Run test set now" button. |
+| `EVAL_MODELS` | `claude,gpt4o` | Models included in the test-set run. |
+
+The test set lives in `srv/lib/eval/abap-testset.json` (12 requests); add your own typical requests there. A run costs about 12 answers per model.
+Token numbers are estimates from text length, because the providers don't all report usage the same way.

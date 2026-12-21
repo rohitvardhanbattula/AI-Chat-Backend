@@ -10,6 +10,7 @@
  * Protocol to the browser (SSE, see server.js):
  *   { status: 'chunk', content: '<delta>' }   append text
  *   { status: 'reset' }                       discard what was shown (ABAP retry, provider fallback)
+ *   { status: 'step', step: {id,label,state,detail?} }  progress of tool calls / checks (live trail in the UI)
  */
 const { AsyncLocalStorage } = require('async_hooks');
 const { StringDecoder } = require('string_decoder');
@@ -21,10 +22,12 @@ class StreamSink {
     /**
      * @param {(delta: string) => void} onChunk
      * @param {() => void} onReset
+     * @param {(step: {id: string, label: string, state: 'running'|'done'|'error', detail?: string}) => void} [onStep]
      */
-    constructor(onChunk, onReset) {
+    constructor(onChunk, onReset, onStep) {
         this.onChunk = onChunk;
         this.onReset = onReset;
+        this.onStep = onStep || null;
         this.text = '';
         this.pendingSeparator = false;
     }
@@ -52,6 +55,14 @@ class StreamSink {
     }
 
     reset() { this.rollbackTo(0); }
+
+    /** Report progress (a tool call or a verification stage). Never throws. */
+    step(id, label, state = 'running', detail) {
+        if (!this.onStep) return;
+        try {
+            this.onStep({ id: String(id), label: String(label).slice(0, 160), state, ...(detail ? { detail: String(detail).slice(0, 300) } : {}) });
+        } catch { /* progress is best-effort */ }
+    }
 }
 
 const runWithStream = (sink, fn) => (sink ? als.run(sink, fn) : fn());

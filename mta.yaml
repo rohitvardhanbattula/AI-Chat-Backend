@@ -50,6 +50,11 @@ modules:
       ORCH_MASKING: "off"
       ORCH_FILTERING: "off"
       ADMIN_USERS: ""                          # usernames allowed to download the eval dataset
+      # ── Admin dashboard / usage (see DEPLOY.md, "Workbench release") ────
+      DAILY_TOKEN_QUOTA: 0                     # estimated tokens per user per day, 0 = no quota
+      PRICE_PER_1M_TOKENS: ""                  # e.g. {"claude":3,"gpt4o":2} for cost estimates
+      EVAL_MODELS: claude,gpt4o                # models in the test-set run
+      EVAL_DAILY_AT: ""                        # e.g. "02:30" (UTC) for a daily test-set run; empty = only manual
     requires:
       - name: ai-chatbackendtest-db
       - name: ai-chatbackend-uaa

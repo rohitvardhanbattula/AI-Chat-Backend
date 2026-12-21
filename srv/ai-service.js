@@ -16,6 +16,8 @@ const { verifyAccessToken, purgeExpiredTokens, ConfigError } = require('./lib/au
 const { executeHttpRequest } = require('@sap-cloud-sdk/http-client');
 const { runWithRequestContext } = require('./lib/data/context');
 const { StreamSink, runWithStream, finishStream } = require('./lib/ai/stream');
+const { enrichPrompt } = require('./lib/abap/sap-features');
+const { runWithUsage } = require('./lib/usage/usage');
 const Memory = require('./lib/handlers/MemoryService');
 const { isUuid } = require('./lib/utils/validation');
 
@@ -232,6 +234,7 @@ module.exports = cds.service.impl(async function () {
         try {
             const mcpBridge = require('./lib/abap/adt-mcp-bridge');
             const result = await mcpBridge.connectWithCredentials(sessionId, { destinationName, user, password, client, language });
+            mcpBridge.setOwner(sessionId, req.user?.userId);
             console.log(`[AIService] establishConnection OK | sessionId=${sessionId} result="${result}"`);
             return result;
         } catch (err) {
@@ -364,14 +367,15 @@ module.exports = cds.service.impl(async function () {
     this.generateStreamNoSession = async function (modelId, prompt, category, extractedText, onChunk, userId, connectionId, opts = {}) {
         const safePrompt = sanitise(prompt, MAX_PROMPT_CHARS);
         const safeSpec = sanitise(extractedText, MAX_SPEC_CHARS) || null;
-        const sink = new StreamSink(onChunk, opts.onReset || (() => {}));
+        const sink = new StreamSink(onChunk, opts.onReset || (() => {}), opts.onStep);
         incrementPromptCount(userId); // fire-and-forget
         try {
             // [[dataset:…]] / [[image:…]] markers in the attachment text unlock the dataset tools / vision input.
-            const output = await runWithStream(sink, () => runWithRequestContext(
+            const output = await runWithUsage({ userId, route: 'stream-compare' }, () => runWithStream(sink, () => runWithRequestContext(
                 { userId, specText: safeSpec, webSearch: opts.webSearch },
-                () => generateWithValidation(connectionId || null, modelId, safePrompt, [], category, safeSpec)
-            ));
+                async () => generateWithValidation(connectionId || null, modelId,
+                    await enrichPrompt(connectionId || null, safePrompt), [], category, safeSpec)
+            )));
             finishStream(sink, output);
         } catch (err) {
             console.error('[generateStreamNoSession]', err?.message);
@@ -456,15 +460,16 @@ module.exports = cds.service.impl(async function () {
         // excludes the current prompt. Older messages arrive as a running summary.
         const dbHistory = Memory.buildHistory(session, messagesData);
         const latencyStart = Date.now();
-        const sink = new StreamSink(onChunk, opts.onReset || (() => {}));
+        const sink = new StreamSink(onChunk, opts.onReset || (() => {}), opts.onStep);
 
         try {
             // Datasets come from this request's attachment or the session's stored spec;
             // images from both as well (they stay visible for follow-up questions).
-            const output = await runWithStream(sink, () => runWithRequestContext(
+            const output = await runWithUsage({ userId, route: 'stream-chat' }, () => runWithStream(sink, () => runWithRequestContext(
                 { userId, specText: functionalSpec, imageText: [safeSpec, session.functionalspec].filter(Boolean).join('\n'), webSearch: opts.webSearch },
-                () => generateWithValidation(sessionId, modelId, safePrompt, dbHistory, category, functionalSpec)
-            ));
+                async () => generateWithValidation(sessionId, modelId,
+                    await enrichPrompt(sessionId, safePrompt), dbHistory, category, functionalSpec)
+            )));
             const latency = Date.now() - latencyStart;
             const now = new Date().toISOString();
 

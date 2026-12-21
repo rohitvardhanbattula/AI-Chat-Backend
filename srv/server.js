@@ -108,6 +108,13 @@ async function runStream(req, res, tag, { requireSession }, work) {
         return res.status(err.statusCode || 400).json({ error: toClientMessage(err) });
     }
 
+    // Optional daily quota (DAILY_TOKEN_QUOTA); off by default.
+    try {
+        await require('./lib/usage/usage').checkQuota(req.user?.userId);
+    } catch (err) {
+        return res.status(err.statusCode || 429).json({ error: toClientMessage(err) });
+    }
+
     initSSE(req, res);
     sendSSE(res, { status: 'thinking' });
 
@@ -130,7 +137,8 @@ async function runStream(req, res, tag, { requireSession }, work) {
         const srv = await cds.connect.to('AIService');
         await work(srv, params,
             chunk => { if (chunk) sendSSE(res, { status: 'chunk', content: chunk }); },
-            () => sendSSE(res, { status: 'reset' }));
+            () => sendSSE(res, { status: 'reset' }),
+            step => sendSSE(res, { status: 'step', step }));
         sendSSE(res, { status: 'done' });
         console.log(`[${tag}] done | user=${req.user?.userId} ms=${Date.now() - startedAt} clientGone=${clientGone}`);
     } catch (err) {
@@ -229,6 +237,48 @@ cds.on('bootstrap', app => {
         }
     );
 
+    // ── Admin dashboard API (XSUAA role collection, via approuter /admin-api/*) ─
+    require('./lib/handlers/admin-routes').register(app, {
+        generate: (...a) => require('./lib/handlers/GenerationHandler').generateWithValidation(...a),
+    });
+
+    // ── Workbench: arena votes, leaderboard, snippets, spec-to-code plan ──────
+    require('./lib/handlers/workbench-routes').register(app, {
+        requireAuth,
+        limiter: makeRateLimiter(10),
+        completeText: (...a) => require('./lib/ai/simple-llm').completeText(...a),
+    });
+
+    // ── SAP features for the UI (read-only, owner of the connection only) ─────
+    // GET /odata/sap/objects?connection=<id>&q=ZCL_SA   → @-mention autocomplete
+    // GET /odata/sap/dumps?connection=<id>              → recent short dumps
+    const sapGuard = (req, res) => {
+        const id = String(req.query.connection || '');
+        if (!isUuid(id)) { res.status(400).json({ error: 'connection must be the chat or connection id.' }); return null; }
+        const bridge = require('./lib/abap/adt-mcp-bridge');
+        if (!bridge.isOwner(id, req.user?.userId)) { res.status(404).json({ error: 'No SAP connection for this chat. Connect SAP first.' }); return null; }
+        return id;
+    };
+    app.get('/odata/sap/objects', requireAuth, async (req, res) => {
+        const id = sapGuard(req, res); if (!id) return;
+        try {
+            const q = String(req.query.q || '').slice(0, 40);
+            res.json({ value: await require('./lib/abap/sap-features').searchObjects(id, q, 12) });
+        } catch (err) {
+            console.warn('[sapObjects] failed:', err?.message);
+            res.status(502).json({ error: 'The SAP system did not answer the search. Try again.' });
+        }
+    });
+    app.get('/odata/sap/dumps', requireAuth, async (req, res) => {
+        const id = sapGuard(req, res); if (!id) return;
+        try {
+            res.json({ value: await require('./lib/abap/sap-features').listDumps(id, 20) });
+        } catch (err) {
+            console.warn('[sapDumps] failed:', err?.message);
+            res.status(502).json({ error: 'Could not read short dumps from the SAP system.' });
+        }
+    });
+
     // ── Evaluation / Prompt Optimizer dataset (admins only) ───────────────────
     // GET /odata/admin/eval-dataset?format=optimizer|jsonl&kind=abap|general|all&split=train|test|all&model=claude&minRating=4
     // Admins: comma-separated usernames in ADMIN_USERS. PII in prompts/answers is masked.
@@ -269,9 +319,9 @@ cds.on('bootstrap', app => {
         requireAuth,
         streamLimiter,
         (req, res) => runStream(req, res, 'streamChatMessage', { requireSession: true },
-            (srv, p, onChunk, onReset) => srv.generateStream(
+            (srv, p, onChunk, onReset, onStep) => srv.generateStream(
                 p.sessionId, p.modelId, p.prompt, p.category, p.extractedText, onChunk, req.user?.userId,
-                { onReset, regenerate: p.regenerate, editMessageId: p.editMessageId, webSearch: p.webSearch }
+                { onReset, onStep, regenerate: p.regenerate, editMessageId: p.editMessageId, webSearch: p.webSearch }
             ))
     );
 
@@ -280,9 +330,9 @@ cds.on('bootstrap', app => {
         requireAuth,
         streamLimiter,
         (req, res) => runStream(req, res, 'streamComparison', { requireSession: false },
-            (srv, p, onChunk, onReset) => srv.generateStreamNoSession(
+            (srv, p, onChunk, onReset, onStep) => srv.generateStreamNoSession(
                 p.modelId, p.prompt, p.category, p.extractedText, onChunk, req.user?.userId, p.connectionId,
-                { onReset, webSearch: p.webSearch }
+                { onReset, onStep, webSearch: p.webSearch }
             ))
     );
 
