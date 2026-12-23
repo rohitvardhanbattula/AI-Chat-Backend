@@ -173,7 +173,7 @@ Pull requests: backend `feat/workbench-ui`, frontend `feat/workbench-ui`. **Merg
 
 ## One-time setup for the admin dashboard (BTP Cockpit, about 10 minutes)
 
-1. **AiChatDestination** (Subaccount → Connectivity → Destinations → Edit): set **Authentication** to `NoAuthentication` and add the property `forwardAuthToken` = `true`. The approuter then passes the admin's BTP login to the backend. Client credentials would replace it with a technical token without the admin's role (403). The chat's own requests carry no BTP login and are unaffected; `jwt_secret` and the other properties stay as they are.
+1. **No destination work.** The frontend's `mta.yaml` defines its own `ai-backend-admin` destination for the admin API, which forwards the admin's BTP login. `AiChatDestination` stays as it is (Client Credentials, which would replace the admin's login). If the backend URL changes, update it in the frontend's `mta.yaml`.
 2. **Role collection.** Subaccount → Security → Role Collections → **AI Chat Admin** (created by the deploy) → Edit → Users: add the admins by e-mail (identity provider: your default IdP).
    If it isn't there, create it and add role **Admin** from application **ai-chatbackend**.
 3. **Open** `https://<your UI url>/admin`. You sign in with your BTP / company login, which is separate from the app's own login.
