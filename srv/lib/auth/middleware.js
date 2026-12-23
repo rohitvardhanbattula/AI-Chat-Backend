@@ -11,6 +11,9 @@ async function requireAuth(req, res, next) {
 
     try {
         const payload = await verifyAccessToken(token);
+        if (require('../admin/config').isBlocked(payload?.userId)) {
+            return res.status(403).json({ error: require('../admin/messages').BLOCKED_MESSAGE, code: 'blocked' });
+        }
         req.user = payload; // { userId, username }
         next();
     } catch (err) {

@@ -49,6 +49,8 @@ const isEnabled = modelId => enabledFor.has(String(modelId || '').toLowerCase())
 
 function modelNameFor(modelId, { complex = false } = {}) {
     const id = String(modelId || '').toLowerCase();
+    const fromPortal = require('../admin/config').modelName(id === 'claude' && complex ? 'claudeComplex' : id);
+    if (fromPortal) return fromPortal;
     if (id === 'claude' && complex) return process.env.ORCH_MODEL_CLAUDE_COMPLEX || DEFAULT_MODELS.claudeComplex;
     return process.env[`ORCH_MODEL_${id.toUpperCase()}`] || DEFAULT_MODELS[id] || DEFAULT_MODELS.gpt4o;
 }

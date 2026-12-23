@@ -111,6 +111,14 @@ function start() {
  */
 function getSystemInstruction(category, modelId) {
     const kind = String(category || '').toLowerCase() === 'general' ? 'general' : 'abap';
+    const model = String(modelId || '').toLowerCase();
+    // 1. A draft being tried from the admin portal (test-set run only)
+    const drafts = require('../usage/usage').getUsageMeta()?.promptDrafts;
+    if (drafts) { const d = (model && drafts[`${kind}@${model}`]) || drafts[kind]; if (d) return d; }
+    // 2. Published in the admin portal
+    const cfg = require('../admin/config');
+    const live = (model && cfg.livePrompt(`${kind}@${model}`)) || cfg.livePrompt(kind);
+    if (live) return live;
     if (enabled && !ENV_OVERRIDE[kind]) {
         const base = `${kind}-system`;
         const hit = (modelId && templates.get(`${base}-${String(modelId).toLowerCase()}`)) || templates.get(base);

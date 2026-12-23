@@ -108,6 +108,14 @@ async function runStream(req, res, tag, { requireSession }, work) {
         return res.status(err.statusCode || 400).json({ error: toClientMessage(err) });
     }
 
+    // Admin portal switches: maintenance mode and models switched off.
+    const adminConfig = require('./lib/admin/config');
+    const paused = adminConfig.maintenance();
+    if (paused) return res.status(503).json({ error: paused.message, code: 'maintenance' });
+    if (adminConfig.isModelDisabled(params.modelId)) {
+        return res.status(503).json({ error: 'This model is temporarily switched off by your administrator. Please choose another model.', code: 'model-off' });
+    }
+
     // Optional daily quota (DAILY_TOKEN_QUOTA); off by default.
     try {
         await require('./lib/usage/usage').checkQuota(req.user?.userId);
@@ -238,9 +246,11 @@ cds.on('bootstrap', app => {
     );
 
     // ── Admin dashboard API (XSUAA role collection, via approuter /admin-api/*) ─
-    require('./lib/handlers/admin-routes').register(app, {
-        generate: (...a) => require('./lib/handlers/GenerationHandler').generateWithValidation(...a),
-    });
+    const generateForAdmin = (...a) => require('./lib/handlers/GenerationHandler').generateWithValidation(...a);
+    require('./lib/handlers/admin-routes').register(app, { generate: generateForAdmin });
+    require('./lib/handlers/admin-portal-routes').register(app, { generate: generateForAdmin });
+    require('./lib/handlers/admin-portal-routes').registerAppStatus(app, requireAuth);
+    cds.once('served', () => require('./lib/admin/config').start());   // after the database is connected
 
     // ── Workbench: arena votes, leaderboard, snippets, spec-to-code plan ──────
     require('./lib/handlers/workbench-routes').register(app, {

@@ -193,3 +193,20 @@ Normal users are not affected. The chat keeps its own login.
 
 The test set lives in `srv/lib/eval/abap-testset.json` (12 requests); add your own typical requests there. A run costs about 12 answers per model.
 Token numbers are estimates from text length, because the providers don't all report usage the same way.
+
+## Admin portal release
+
+**Database:** 6 new columns on `Users` (`maxChats`, `maxMessages`, `plan`, `limitsUntil`, `blocked`, `blockedNote`) and one new table `AdminData` (settings, prompt versions and the audit log). Deploy the **whole** backend archive so the HANA deployer runs:
+
+```
+mbt build
+cf deploy mta_archives/<backend>.mtar
+```
+
+Then deploy the frontend. Nothing to set up in the BTP Cockpit beyond the existing "AI Chat Admin" role collection.
+
+**What the portal controls (no redeploy):** default limits (10 chats, 20 messages per chat until you change them), limit plans, per-user limits with an optional end date, block/unblock, sign-out, model on/off switches and exact model names, announcement banner, maintenance mode, daily token cap, prices, all prompts (with versions, compare, try on the test set, roll back), and the test set.
+
+**Precedence:** a value saved in the portal wins over `mta.yaml` / `cf set-env`; "Reset" in the portal goes back to them. Changes apply within 30 seconds on every instance (`ADMIN_CONFIG_REFRESH_MS`).
+
+**Privacy:** the portal shows counts, dates and check results only. Chat titles and messages are never sent to it.

@@ -18,15 +18,20 @@ const MODELS = String(process.env.EVAL_MODELS || 'claude,gpt4o').split(',').map(
 
 let current = null;   // { runId, startedAt, done, total, model }
 
-const loadTestset = () => JSON.parse(fs.readFileSync(TESTSET_PATH, 'utf8'));
+const builtInTestset = () => JSON.parse(fs.readFileSync(TESTSET_PATH, 'utf8'));
+/** The test set edited in the admin portal, else the built-in one. */
+const loadTestset = () => {
+    const saved = require('../admin/config').get('eval.testset');
+    return Array.isArray(saved) && saved.length ? saved : builtInTestset();
+};
 const status = () => current;
 
 /** Run one prompt; resolves to { id, outcome, attempts, latencyMs, error? }. */
-async function runOne(generate, modelId, item) {
+async function runOne(generate, modelId, item, promptDrafts) {
     const result = { id: item.id, outcome: 'error', attempts: 0, latencyMs: 0 };
     const started = Date.now();
     try {
-        await runWithUsage({ userId: 'eval', route: 'eval', onResult: u => { result.outcome = u.outcome; result.attempts = u.attempts; } },
+        await runWithUsage({ userId: 'eval', route: 'eval', promptDrafts, onResult: u => { result.outcome = u.outcome; result.attempts = u.attempts; } },
             () => generate(null, modelId, item.prompt, [], item.category, null));
     } catch (err) {
         result.outcome = 'error';
@@ -53,26 +58,28 @@ function summarise(results) {
  * Start a run in the background. Returns the runId, or null if one is already running.
  * @param {Function} generate  generateWithValidation (injected for tests)
  */
-function startRun(generate, { models = MODELS, testset = loadTestset(), save = true } = {}) {
+function startRun(generate, { models = MODELS, testset = loadTestset(), save = true, promptDrafts = null, label = null } = {}) {
     if (current && !current.finishedAt) return null;
     const runId = crypto.randomUUID();
-    current = { runId, startedAt: new Date().toISOString(), done: 0, total: models.length * testset.length, model: null, finishedAt: null };
+    current = { runId, label, startedAt: new Date().toISOString(), done: 0, total: models.length * testset.length, model: null, finishedAt: null };
     const promise = (async () => {
         const summaries = [];
         for (const modelId of models) {
             current.model = modelId;
             const results = [];
             for (const item of testset) {
-                results.push(await runOne(generate, modelId, item));
+                results.push(await runOne(generate, modelId, item, promptDrafts));
                 current.done++;
             }
             const sum = summarise(results);
             summaries.push({ modelId, ...sum, results });
             console.log(`[eval] ${runId} ${modelId}: ${JSON.stringify(sum)}`);
             if (save) {
-                await INSERT.into('sap.aigateway.EvalRuns').entries({
-                    ID: crypto.randomUUID(), runId, modelId, ...sum, details: JSON.stringify(results),
-                }).catch(err => console.error('[eval] save failed:', err?.message));
+                // CAP queries are thenables without .catch(), so wrap in a real promise.
+                await Promise.resolve(INSERT.into('sap.aigateway.EvalRuns').entries({
+                    ID: crypto.randomUUID(), runId, modelId: label ? `${modelId} (${label})`.slice(0, 50) : modelId,
+                    ...sum, details: JSON.stringify(results),
+                })).catch(err => console.error('[eval] save failed:', err?.message));
             }
         }
         current.finishedAt = new Date().toISOString();
@@ -104,4 +111,4 @@ function scheduleDaily(generate) {
     return timer;
 }
 
-module.exports = { startRun, status, scheduleDaily, summarise, loadTestset };
+module.exports = { startRun, status, scheduleDaily, summarise, loadTestset, builtInTestset, MODELS };
