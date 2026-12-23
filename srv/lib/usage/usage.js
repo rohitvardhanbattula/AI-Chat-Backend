@@ -59,20 +59,25 @@ async function usedTokensToday(userId) {
 }
 
 /** Throws a 429 AppError when the user's daily quota is used up. No quota → no DB read. */
+const quotaNow = () => Number(require('../admin/config').get('usage.dailyTokenQuota')) || 0;
+
 async function checkQuota(userId) {
-    if (!DAILY_TOKEN_QUOTA || !userId) return;
+    const quota = quotaNow();
+    if (!quota || !userId) return;
     let used;
     try { used = await usedTokensToday(userId); } catch (err) {
         console.warn('[usage] quota check failed, allowing request:', err?.message);
         return;
     }
-    if (used >= DAILY_TOKEN_QUOTA) {
-        throw new AppError(429, `You've used today's AI quota (${DAILY_TOKEN_QUOTA.toLocaleString('en')} tokens). It resets at midnight UTC.`);
+    if (used >= quota) {
+        throw new AppError(429, `You've used today's AI quota (${quota.toLocaleString('en')} tokens). It resets at midnight UTC.`);
     }
 }
 
 function prices() {
+    const saved = require('../admin/config').get('usage.prices');
+    if (saved && typeof saved === 'object') return saved;
     try { return JSON.parse(process.env.PRICE_PER_1M_TOKENS || '{}') || {}; } catch { return {}; }
 }
 
-module.exports = { runWithUsage, getUsageMeta, recordUsage, checkQuota, usedTokensToday, estimateTokens, prices, DAILY_TOKEN_QUOTA };
+module.exports = { runWithUsage, getUsageMeta, recordUsage, checkQuota, usedTokensToday, estimateTokens, prices, DAILY_TOKEN_QUOTA, quotaNow };

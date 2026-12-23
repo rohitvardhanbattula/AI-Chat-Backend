@@ -4,7 +4,7 @@ const { validateAbapSyntax } = require('./lib/abap/validation');
 const { generateWithValidation } = require('./lib/handlers/GenerationHandler');
 const AuthService = require('./lib/handlers/AuthService');
 const {
-    MAX_PROMPTS_PER_SESSION, MAX_CHATS_PER_USER, MAX_PROMPT_CHARS, MAX_SPEC_CHARS, MAX_TITLE_CHARS,
+    MAX_PROMPT_CHARS, MAX_SPEC_CHARS, MAX_TITLE_CHARS,
     MAX_SEED_MESSAGES, ALLOWED_MODEL_IDS
 } = require('./lib/utils/constants');
 const { AppError, toClientMessage } = require('./lib/utils/errors');
@@ -43,6 +43,9 @@ async function incrementPromptCount(userId) {
     }
 }
 
+const adminConfig = require('./lib/admin/config');
+const { BLOCKED_MESSAGE, limitReachedMessage } = require('./lib/admin/messages');
+
 // ── JWT guard for CDS actions that need authentication ─────────────────────────
 async function requireJwt(req) {
     const headers = req._.req?.headers;
@@ -54,6 +57,7 @@ async function requireJwt(req) {
 
     try {
         const payload = await verifyAccessToken(token);
+        if (adminConfig.isBlocked(payload?.userId)) return req.reject(403, BLOCKED_MESSAGE);
         req.user = payload;
     } catch (err) {
         if (err instanceof ConfigError) {
@@ -153,15 +157,16 @@ module.exports = cds.service.impl(async function () {
         // limit — the second call blocks until the first commits (releasing the
         // lock), by which point its own count query sees the first call's insert.
         // No-op on sqlite (dev); enforced as a real row lock on HANA (prod).
-        await SELECT.one.from('sap.aigateway.Users').where({ ID: userId }).forUpdate();
+        const owner = await SELECT.one.from('sap.aigateway.Users').where({ ID: userId }).forUpdate();
 
         const [{ count }] = await SELECT
             .from('sap.aigateway.ChatSessions')
             .columns('count(*) as count')
             .where({ userId });
 
-        if (Number(count) >= MAX_CHATS_PER_USER) {
-            return req.reject(403, `Maximum of ${MAX_CHATS_PER_USER} chats reached.`);
+        const { maxChats } = adminConfig.limitsFor(owner);
+        if (maxChats && Number(count) >= maxChats) {
+            return req.reject(403, limitReachedMessage('chats', maxChats));
         }
 
         const crypto = require('crypto');
@@ -330,7 +335,7 @@ module.exports = cds.service.impl(async function () {
     });
 
     // ── Chat search (titles + message text) ────────────────────────────────
-    // Users have at most MAX_CHATS_PER_USER sessions × MAX_PROMPTS_PER_SESSION
+    // Users have at most maxChats sessions × maxMessages (admin portal limits)
     // prompts, so matching in JS is cheap and works the same on HANA and SQLite
     // (LIKE on NCLOB columns is not portable).
     this.on('searchChats', async (req) => {
@@ -440,8 +445,9 @@ module.exports = cds.service.impl(async function () {
             if (!safePrompt) throw new AppError(400, 'prompt is required.');
 
             const userMessageCount = messagesData.reduce((acc, m) => acc + (m.role === 'user' ? 1 : 0), 0);
-            if (userMessageCount >= MAX_PROMPTS_PER_SESSION) {
-                throw new AppError(403, `Maximum prompt limit (${MAX_PROMPTS_PER_SESSION}) reached. Please start a new chat.`);
+            const { maxMessages } = await adminConfig.limitsForUserId(userId);
+            if (maxMessages && userMessageCount >= maxMessages) {
+                throw new AppError(403, limitReachedMessage('messages', maxMessages));
             }
 
             await tx.run(INSERT.into('sap.aigateway.ChatMessages').entries({

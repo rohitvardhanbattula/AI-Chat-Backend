@@ -11,6 +11,13 @@ entity Users : cuid, managed {
     failedLogins : Integer  default 0;
     lockedUntil  : Timestamp;
     promptCount  : Integer  default 0; // total number of prompts sent by this user
+    // Set in the admin portal. Empty = the default for everyone (Settings), 0 = unlimited.
+    maxChats     : Integer;
+    maxMessages  : Integer;   // messages per chat
+    plan         : String(40);  // a named limit plan from Settings
+    limitsUntil  : Timestamp; // personal limits/plan end here (temporary boost); empty = no end
+    blocked      : Boolean  default false;
+    blockedNote  : String(255);
 }
 
 entity ChatSessions : cuid, managed {
@@ -146,4 +153,16 @@ entity EvalRuns : cuid, managed {
     errors     : Integer;         // the model call failed
     avgLatency : Integer;
     details    : LargeString;     // JSON per prompt
+}
+
+// Admin portal storage, one table for three kinds of rows:
+//   setting  name = setting name, value = JSON           (one row per key)
+//   prompt   name = prompt name, value = text            (one row per saved version)
+//   audit    name = action,      value = JSON details    (one row per admin change)
+entity AdminData : cuid, managed {
+    kind  : String(20);
+    name  : String(120);
+    value : LargeString;
+    note  : String(500);
+    actor : String(255);
 }

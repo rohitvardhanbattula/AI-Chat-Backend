@@ -2,7 +2,7 @@
 const bcrypt = require('bcryptjs');
 const { sendMail } = require('@sap-cloud-sdk/mail-client');
 const {
-    MAX_CHATS_PER_USER, MAX_FAILED_LOGINS, ACCOUNT_LOCK_DURATION,
+    MAX_FAILED_LOGINS, ACCOUNT_LOCK_DURATION,
     OTP_EXPIRY_MINUTES, BCRYPT_ROUNDS, ALLOWED_EMAIL_DOMAIN
 } = require('../utils/constants');
 const {
@@ -52,6 +52,9 @@ function checkForgotPasswordRateLimit(username) {
 }
 
 // ── Service ───────────────────────────────────────────────────────────────────
+const adminConfig = require('../admin/config');
+const { BLOCKED_MESSAGE, limitReachedMessage } = require('../admin/messages');
+
 class AuthService {
 
     // ── Chat limits ───────────────────────────────────────────────────────────
@@ -66,9 +69,9 @@ class AuthService {
             .columns('count(*) as count')
             .where({ userId });
 
-        if (Number(count) >= MAX_CHATS_PER_USER) {
-            return req.reject(403,
-                `Maximum of ${MAX_CHATS_PER_USER} chats reached. Please delete an older chat.`);
+        const { maxChats } = await adminConfig.limitsForUserId(userId);
+        if (maxChats && Number(count) >= maxChats) {
+            return req.reject(403, limitReachedMessage('chats', maxChats));
         }
     }
 
@@ -188,6 +191,7 @@ class AuthService {
         if (!user.isVerified) {
             return req.reject(403, 'Email not verified. Please register to get a new code.');
         }
+        if (user.blocked) return req.reject(403, BLOCKED_MESSAGE);
 
         // Reset failed counter on successful login
         if ((user.failedLogins || 0) > 0) {
@@ -209,6 +213,7 @@ class AuthService {
             const { userId } = await rotateRefreshToken(refreshTokenValue);
             const user        = await SELECT.one.from('sap.aigateway.Users').where({ ID: userId });
             if (!user) return req.reject(401, 'User not found.');
+            if (user.blocked) return req.reject(403, BLOCKED_MESSAGE);
 
             const tokens = await buildAuthTokens(user.ID, user.username);
             return tokens;

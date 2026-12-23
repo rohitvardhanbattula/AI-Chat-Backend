@@ -147,7 +147,7 @@ function register(app, { requireAuth, limiter, completeText }) {
         const spec = str(req.body?.spec, MAX_SPEC_CHARS);
         if (spec.length < 20) return res.status(400).json({ error: 'Paste or attach a specification first (at least a few sentences).' });
         try {
-            const text = await completeText(PLAN_SYSTEM, `Functional specification:\n\n${spec}`, { maxTokens: 2_000 });
+            const text = await completeText(require('../admin/config').livePrompt('planner') || PLAN_SYSTEM, `Functional specification:\n\n${spec}`, { maxTokens: 2_000 });
             const objects = parsePlan(text);
             if (!objects.length) return res.status(502).json({ error: 'The model did not return a usable object list. Try again.' });
             res.json({ objects });
@@ -158,4 +158,4 @@ function register(app, { requireAuth, limiter, completeText }) {
     });
 }
 
-module.exports = { register, leaderboard, parsePlan };
+module.exports = { PLAN_SYSTEM, register, leaderboard, parsePlan };
